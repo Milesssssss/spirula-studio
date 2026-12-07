@@ -35,13 +35,15 @@ float3 _sh_load_qw<let BITS : int>(uint* packed, float2* bounds, gindex_t base,
     gindex_t cell0 = sh_cell_at_w(base, 3 * j, pair_pitch);
     gindex_t cell1 = sh_cell_at_w(base, 3 * j + 1, pair_pitch);
     gindex_t cell2 = sh_cell_at_w(base, 3 * j + 2, pair_pitch);
-    // Both strides are a multiple of 256, so shifting cell and stride down
-    // by 8 leaves the quotient exact and the numerator in u32; a 64-bit
-    // divide is not an option, Intel/ANV hangs lowering the one slang emits.
-    uint sblk = uint(bounds_stride >> 8);
-    float2 mm0 = bounds[uint(cell0 >> 8) / sblk];
-    float2 mm1 = bounds[uint(cell1 >> 8) / sblk];
-    float2 mm2 = bounds[uint(cell2 >> 8) / sblk];
+    // FPBO shares one bound across the splat; AoS uses 256-cell blocks.
+    float2 mm0, mm1, mm2;
+    if (pair_pitch > 0) {
+        mm0 = mm1 = mm2 = bounds[uint(base >> 8) / uint(bounds_stride >> 8)];
+    } else {
+        mm0 = bounds[uint(cell0 >> 8)];
+        mm1 = bounds[uint(cell1 >> 8)];
+        mm2 = bounds[uint(cell2 >> 8)];
+    }
     const float inv = BITS == 8 ? (1.0f / 255.0f) : (1.0f / 65535.0f);
     return float3(
         mm0.x + (mm0.y - mm0.x) * (float(_sh_fetch_qw<BITS>(packed, cell0)) * inv),

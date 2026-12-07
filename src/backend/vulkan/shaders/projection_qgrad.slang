@@ -17,7 +17,6 @@
 #include "sh_quant.slang"
 #include "sh_vjp.slang"
 #include "view_color.slang"
-#include "atomic_float.slang"
 #include "proj_bwd_common.slang"
 #include "optim_quant.slang"
 
@@ -94,8 +93,8 @@ void _qg_nonsh<let PRIMS : int>(bool active, uint* packed, float2* bounds,
             vals[i] = gradq_decode1<16>(packed, uint(PRIMS) * gid + uint(i),
                                         old) +
                       vals_in[i];
-            mm_t.x = min(mm_t.x, vals[i]);
-            mm_t.y = max(mm_t.y, vals[i]);
+            mm_t.x = _oq_min(mm_t.x, vals[i]);
+            mm_t.y = _oq_max(mm_t.y, vals[i]);
         }
     } else {
         [ForceUnroll]
@@ -147,8 +146,8 @@ void _qg_color_cell<let encode : bool>(
         uint code = gradq_encode1<8>(nv, new_mm) & 0xffu;
         _qg_color_word(words, cell, first, last, code, acc);
     } else {
-        mm.x = min(mm.x, nv);
-        mm.y = max(mm.y, nv);
+        mm.x = _oq_min(mm.x, nv);
+        mm.y = _oq_max(mm.y, nv);
     }
 }
 
@@ -187,24 +186,11 @@ void _qg_color_pass<let encode : bool>(
 
 // The per-splat camera loop, generic over the two projection spec axes so the
 // entry point folds them once (its block reduces stay outside).
+// Pass 1 (projection VJP), generic over camera model & distortion tier.
 [ForceInline]
-void _qg_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
-    ProjectionQgradParams p, uint gid, bool inside, int cid_0, int cid_1,
+void _qg_proj_loop<let cam : CameraModelType, D : ICameraDistortion>(
+    ProjectionQgradParams p, PbSplat s, uint gid, int cid_0, int cid_1,
     inout PbGrads g) {
-    if (!inside)
-        return;
-    PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
-                              p.features_dc, gid);
-    ShAddrW sha = sh_quant_addr_w(p.num_sh_buffer,
-                                 i64mem_get(p.sh_value_bounds_stride));
-    ColorRow row;
-    row.fp32 =
-        elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
-    row.packed = p.sh_value_packed;
-    row.bounds = p.sh_value_bounds;
-    row.base = sh_addr_base(sha, gid);
-    row.bounds_stride = sha.bounds_stride;
-    row.pair_pitch = sha.pair_pitch;
     for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
         // Packed: the forward emits (gaussian, camera) order, so cid_t is
         // the out_idx that indexes aabb / camera_ids / vs_screen.
@@ -216,26 +202,18 @@ void _qg_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
                                           p.dist_coeffs, uint(cid));
         if (kEval3d != 0) {
             float* v_row = scrg_row(p.vs_screen, idx);
-            float3 v_ss = scrg_scale(v_row);
-            float v_so = scrg_opac(v_row);
-            float3 v_rgb = scrg_rgb(v_row);
-            pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_ss, v_so, g);
-            pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+            pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, scrg_scale(v_row),
+                                 scrg_opac(v_row), g);
         } else {
             float* v_row = scr2_row(p.vs_screen, idx);
-            float2 v_xy = scr2_xy(v_row);
-            float v_depth = scr2_depth(v_row);
-            float3 v_conic = scr2_conic(v_row);
-            float v_opac = scr2_opac(v_row);
-            float3 v_rgb = scr2_rgb(v_row);
-            pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic,
-                              v_opac, g);
-            pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+            pb_vjp_2d<cam, D>(s, c, p.width, p.height, scr2_xy(v_row),
+                              scr2_depth(v_row), scr2_conic(v_row),
+                              scr2_opac(v_row), g);
         }
     }
 }
 
-#define _qg_call(M, D) _qg_camera_loop<M, D>(p, gid, inside, cid_0, cid_1, g)
+#define _qg_call(M, D) _qg_proj_loop<M, D>(p, s, gid, cid_0, cid_1, g)
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -256,7 +234,34 @@ void projection_qgrad(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     }
 
     PbGrads g = pb_grads_zero();
-    SS_DISPATCH_CAM_DIST(_qg_call)
+    if (inside) {
+        PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
+                                  p.features_dc, gid);
+        SS_DISPATCH_CAM_DIST(_qg_call)
+        // Pass 2 (colour VJP): hoisted outside camera/distortion dispatch.
+        ShAddrW sha = sh_quant_addr_w(p.num_sh_buffer,
+                                      i64mem_get(p.sh_value_bounds_stride));
+        ColorRow row;
+        row.fp32 =
+            elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
+        row.packed = p.sh_value_packed;
+        row.bounds = p.sh_value_bounds;
+        row.base = sh_addr_base(sha, gid);
+        row.bounds_stride = sha.bounds_stride;
+        row.pair_pitch = sha.pair_pitch;
+        for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
+            int idx = (kPacked != 0) ? cid_t : cid_t * int(p.N) + int(gid);
+            int cid = (kPacked != 0) ? p.camera_ids[idx] : cid_t;
+            if (aabb16_is_empty(p.aabb[idx]))
+                continue;
+            float3x3 R;
+            float3 t;
+            pb_load_viewmat(p.viewmats, uint(cid), R, t);
+            float3 v_rgb = kEval3d != 0 ? scrg_rgb(scrg_row(p.vs_screen, idx))
+                                        : scr2_rgb(scr2_row(p.vs_screen, idx));
+            pb_color_vjp_rt(s, R, t, row, int(p.sb_base), v_rgb, g);
+        }
+    }
 
     // fp32 geometry writeback (3DGUT: add proj contribution onto the
     // raster-bwd world grads; one owner thread per gid -> race-free adds).

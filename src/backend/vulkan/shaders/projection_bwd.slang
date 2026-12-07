@@ -16,6 +16,7 @@
 #include "sh_vjp.slang"
 #include "view_color.slang"
 #include "atomic_float.slang"
+#define SS_PB_SCATTER 1
 #include "proj_bwd_common.slang"
 
 [SpecializationConstant]
@@ -67,8 +68,26 @@ struct ProjectionBwd3dgsParams {
     uint32_t _pad0;
 };
 
-void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
-    ProjectionBwd3dgsParams p, uint idx) {
+void _pb_proj_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
+    ProjectionBwd3dgsParams p, uint cid, PbSplat s, float2 v_xy, float v_depth,
+    float3 v_conic, float v_opac, inout PbGrads g) {
+    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
+                                      cid);
+    pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic, v_opac,
+                      g);
+}
+
+#define _pb_call_2d(M, D) \
+    _pb_proj_3dgs<M, D>(p, cid, s, v_xy, v_depth, v_conic, v_opac, g)
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void projection_bwd_3dgs(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                         uniform ProjectionBwd3dgsParams* pp) {
+    ProjectionBwd3dgsParams p = *pp;
+    uint idx = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
+    uint total = (kPacked != 0) ? p.N : p.C * p.N;
+    if (idx >= total) return;
     uint cid, gid;
     if (kPacked != 0) {
         cid = uint(p.camera_ids[idx]);
@@ -80,11 +99,8 @@ void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
         gid = idx % p.N;
     }
 
-    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
-                                      cid);
     PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
                               p.features_dc, gid);
-
     float* v_row = scr2_row(p.vs_screen, idx);
     float2 v_xy = scr2_xy(v_row);
     float v_depth = scr2_depth(v_row);
@@ -93,8 +109,11 @@ void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
     float3 v_rgb = scr2_rgb(v_row);
 
     PbGrads g = pb_grads_zero();
-    pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic, v_opac,
-                      g);
+    SS_DISPATCH_CAM_DIST(_pb_call_2d)
+
+    float3x3 R;
+    float3 t;
+    pb_load_viewmat(p.viewmats, cid, R, t);
     ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
                                 i64mem_get(p.sh_bounds_stride));
     gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
@@ -106,7 +125,7 @@ void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
     row.base = sh_addr_base(a, gid);
     row.bounds_stride = a.bounds_stride;
     row.pair_pitch = a.pair_pitch;
-    pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    pb_color_vjp_rt(s, R, t, row, int(p.sb_base), v_rgb, g);
 
     pb_add3(p.vw_means + 3 * gid, g.v_mean);
     pb_add4(p.vw_quats + 4 * gid, g.v_quat);
@@ -117,19 +136,6 @@ void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
 
     if (kViewmatGrad != 0)
         pb_scatter_viewmat(p.v_viewmats, cid, g.v_R, g.v_t);
-}
-
-#define _pb_call_2d(M, D) _pb_run_3dgs<M, D>(p, idx)
-
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void projection_bwd_3dgs(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
-                         uniform ProjectionBwd3dgsParams* pp) {
-    ProjectionBwd3dgsParams p = *pp;
-    uint idx = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
-    uint total = (kPacked != 0) ? p.N : p.C * p.N;
-    if (idx >= total) return;
-    SS_DISPATCH_CAM_DIST(_pb_call_2d)
 }
 #undef _pb_call_2d
 
@@ -175,8 +181,24 @@ struct ProjectionBwd3dgutParams {
     uint32_t _pad0;
 };
 
-void _pb_run_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
-    ProjectionBwd3dgutParams p, uint idx) {
+void _pb_proj_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
+    ProjectionBwd3dgutParams p, uint cid, PbSplat s, float3 v_sscale,
+    float v_sopac, inout PbGrads g) {
+    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
+                                      cid);
+    pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_sscale, v_sopac, g);
+}
+
+#define _pb_call_3d(M, D) _pb_proj_3dgut<M, D>(p, cid, s, v_sscale, v_sopac, g)
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void projection_bwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
+                          uniform ProjectionBwd3dgutParams* pp) {
+    ProjectionBwd3dgutParams p = *pp;
+    uint idx = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
+    uint total = (kPacked != 0) ? p.N : p.C * p.N;
+    if (idx >= total) return;
     uint cid, gid;
     if (kPacked != 0) {
         cid = uint(p.camera_ids[idx]);
@@ -188,18 +210,19 @@ void _pb_run_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
         gid = idx % p.N;
     }
 
-    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
-                                      cid);
     PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
                               p.features_dc, gid);
-
     float* v_row = scrg_row(p.vs_screen, idx);
     float3 v_sscale = scrg_scale(v_row);
     float v_sopac = scrg_opac(v_row);
     float3 v_rgb = scrg_rgb(v_row);
 
     PbGrads g = pb_grads_zero();
-    pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_sscale, v_sopac, g);
+    SS_DISPATCH_CAM_DIST(_pb_call_3d)
+
+    float3x3 R;
+    float3 t;
+    pb_load_viewmat(p.viewmats, cid, R, t);
     ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
                                 i64mem_get(p.sh_bounds_stride));
     gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
@@ -211,7 +234,7 @@ void _pb_run_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
     row.base = sh_addr_base(a, gid);
     row.bounds_stride = a.bounds_stride;
     row.pair_pitch = a.pair_pitch;
-    pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    pb_color_vjp_rt(s, R, t, row, int(p.sb_base), v_rgb, g);
 
     pb_add3(p.vw_means + 3 * gid, g.v_mean);
     pb_add4(p.vw_quats + 4 * gid, g.v_quat);
@@ -222,19 +245,6 @@ void _pb_run_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
 
     if (kViewmatGrad != 0)
         pb_scatter_viewmat(p.v_viewmats, cid, g.v_R, g.v_t);
-}
-
-#define _pb_call_3d(M, D) _pb_run_3dgut<M, D>(p, idx)
-
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void projection_bwd_3dgut(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
-                          uniform ProjectionBwd3dgutParams* pp) {
-    ProjectionBwd3dgutParams p = *pp;
-    uint idx = (wg.y * p.wgs_per_row + wg.x) * 128 + tid;
-    uint total = (kPacked != 0) ? p.N : p.C * p.N;
-    if (idx >= total) return;
-    SS_DISPATCH_CAM_DIST(_pb_call_3d)
 }
 #undef _pb_call_3d
 

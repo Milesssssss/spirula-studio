@@ -108,14 +108,22 @@ int64_t sh_fpbo_base(int64_t gid, int cells_per_splat) {
            + (gid & 255) * 2;
 }
 
-[ForceInline]
 float3 _sh_load_q8(uint8_t* packed, float2* bounds, int64_t base, int j, int64_t bounds_stride, int64_t pair_pitch) {
     int64_t cell0 = sh_cell_at(base, 3*j, pair_pitch);
     int64_t cell1 = sh_cell_at(base, 3*j+1, pair_pitch);
     int64_t cell2 = sh_cell_at(base, 3*j+2, pair_pitch);
-    float2 mm0 = bounds[(int)(cell0 / bounds_stride)];
-    float2 mm1 = bounds[(int)(cell1 / bounds_stride)];
-    float2 mm2 = bounds[(int)(cell2 / bounds_stride)];
+    float2 mm0, mm1, mm2;
+    if (pair_pitch > 0) {
+        mm0 = mm1 = mm2 = bounds[(int)(base / bounds_stride)];
+    } else if (bounds_stride == 256) {
+        mm0 = bounds[(int)(cell0 >> 8)];
+        mm1 = bounds[(int)(cell1 >> 8)];
+        mm2 = bounds[(int)(cell2 >> 8)];
+    } else {
+        mm0 = bounds[(int)(cell0 / bounds_stride)];
+        mm1 = bounds[(int)(cell1 / bounds_stride)];
+        mm2 = bounds[(int)(cell2 / bounds_stride)];
+    }
     const float inv = 1.0f / 255.0f;
     return float3(
         mm0.x + (mm0.y - mm0.x) * (float(packed[cell0]) * inv),
@@ -124,14 +132,22 @@ float3 _sh_load_q8(uint8_t* packed, float2* bounds, int64_t base, int j, int64_t
     );
 }
 
-[ForceInline]
 float3 _sh_load_q16(uint16_t* packed, float2* bounds, int64_t base, int j, int64_t bounds_stride, int64_t pair_pitch) {
     int64_t cell0 = sh_cell_at(base, 3*j, pair_pitch);
     int64_t cell1 = sh_cell_at(base, 3*j+1, pair_pitch);
     int64_t cell2 = sh_cell_at(base, 3*j+2, pair_pitch);
-    float2 mm0 = bounds[(int)(cell0 / bounds_stride)];
-    float2 mm1 = bounds[(int)(cell1 / bounds_stride)];
-    float2 mm2 = bounds[(int)(cell2 / bounds_stride)];
+    float2 mm0, mm1, mm2;
+    if (pair_pitch > 0) {
+        mm0 = mm1 = mm2 = bounds[(int)(base / bounds_stride)];
+    } else if (bounds_stride == 256) {
+        mm0 = bounds[(int)(cell0 >> 8)];
+        mm1 = bounds[(int)(cell1 >> 8)];
+        mm2 = bounds[(int)(cell2 >> 8)];
+    } else {
+        mm0 = bounds[(int)(cell0 / bounds_stride)];
+        mm1 = bounds[(int)(cell1 / bounds_stride)];
+        mm2 = bounds[(int)(cell2 / bounds_stride)];
+    }
     const float inv = 1.0f / 65535.0f;
     return float3(
         mm0.x + (mm0.y - mm0.x) * (float(packed[cell0]) * inv),

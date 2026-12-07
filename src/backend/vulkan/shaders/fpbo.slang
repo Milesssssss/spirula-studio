@@ -22,7 +22,6 @@
 #include "sh_vjp.slang"
 #include "view_color.slang"
 #include "sb_cells.slang"
-#include "atomic_float.slang"
 #include "proj_bwd_common.slang"
 #include "optim_quant.slang"
 #include "screen_size_hinge.slang"
@@ -168,23 +167,10 @@ void _fp_emit_cell(uint c, uint st, uint vv, uint* wp_s, uint* wp_v,
 // optim_quant.slang (oq_state_read / oq_accum_us / oq_state_encode /
 // oq_sqrt3 / oq_sqrt4), shared with optim_geometry.slang.
 
-// The per-splat camera loop, generic over the two projection spec axes so the
-// entry point folds them once (its block reduces stay outside).
+// Per-splat projection VJP pass, generic over camera model & distortion tier.
 [ForceInline]
-void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
-    FpboParams p, PbSplat s, uint gid, int cid_0, int cid_1, gindex_t qbase,
-    gindex_t vstride, gindex_t vpitch, inout PbGrads g) {
-    ColorRow row;
-    row.fp32 = elem_at(p.features_sh,
-                       (gindex_t)(3u * p.num_sh_buffer) * (gindex_t)gid);
-    row.packed = p.sh_value_packed;
-    row.bounds = p.sh_value_bounds;
-    row.base = qbase;
-    row.bounds_stride = vstride;
-    row.pair_pitch = vpitch;
-    // Two passes, projection then colour: the colour VJP's v_sh row is then
-    // still zero through the projection VJP's autodiff temporaries. One loop
-    // held both and spilled 1.5 KB per thread (fpbo_bench 10.4 -> 8.7 ms at 1M).
+void _fpbo_proj_loop<let cam : CameraModelType, D : ICameraDistortion>(
+    FpboParams p, PbSplat s, uint gid, int cid_0, int cid_1, inout PbGrads g) {
     for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
         // Packed: the forward emits (gaussian, camera) order, so cid_t is
         // the out_idx that indexes aabb / camera_ids / vs_screen.
@@ -205,21 +191,10 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
                               scr2_opac(v_row), g);
         }
     }
-    for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
-        int idx = (kPacked != 0) ? cid_t : cid_t * int(p.N) + int(gid);
-        int cid = (kPacked != 0) ? p.camera_ids[idx] : cid_t;
-        if (aabb16_is_empty(p.aabb[idx]))
-            continue;
-        PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
-                                          p.dist_coeffs, uint(cid));
-        float3 v_rgb = kEval3d != 0 ? scrg_rgb(scrg_row(p.vs_screen, idx))
-                                    : scr2_rgb(scr2_row(p.vs_screen, idx));
-        pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
-    }
 }
 
 #define _fpbo_call(M, D) \
-    _fpbo_camera_loop<M, D>(p, s, gid, cid_0, cid_1, qbase, vstride, vpitch, g)
+    _fpbo_proj_loop<M, D>(p, s, gid, cid_0, cid_1, g)
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -276,6 +251,27 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         gindex_t vstride = sha.bounds_stride;
         gindex_t vpitch = sha.pair_pitch;
         SS_DISPATCH_CAM_DIST(_fpbo_call)
+        // Pass 2 (colour VJP): hoisted outside camera/distortion dispatch.
+        ColorRow row;
+        row.fp32 = elem_at(p.features_sh,
+                           (gindex_t)(3u * p.num_sh_buffer) * (gindex_t)gid);
+        row.packed = p.sh_value_packed;
+        row.bounds = p.sh_value_bounds;
+        row.base = qbase;
+        row.bounds_stride = vstride;
+        row.pair_pitch = vpitch;
+        for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
+            int idx = (kPacked != 0) ? cid_t : cid_t * int(p.N) + int(gid);
+            int cid = (kPacked != 0) ? p.camera_ids[idx] : cid_t;
+            if (aabb16_is_empty(p.aabb[idx]))
+                continue;
+            float3x3 R;
+            float3 t;
+            pb_load_viewmat(p.viewmats, uint(cid), R, t);
+            float3 v_rgb = kEval3d != 0 ? scrg_rgb(scrg_row(p.vs_screen, idx))
+                                        : scr2_rgb(scr2_row(p.vs_screen, idx));
+            pb_color_vjp_rt(s, R, t, row, int(p.sb_base), v_rgb, g);
+        }
 
         bool rendered = g.v_opacity != 0.0f;
         if (p.has_visit != 0)

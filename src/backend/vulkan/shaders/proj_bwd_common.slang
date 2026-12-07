@@ -55,15 +55,20 @@ struct PbCamera<D : ICameraDistortion> {
 };
 
 [ForceInline]
-PbCamera<D> pb_load_camera<D : ICameraDistortion>(
-    float* viewmats, float4* intrins, float* dist_coeffs, uint cid) {
-    PbCamera<D> c;
+void pb_load_viewmat(float* viewmats, uint cid, out float3x3 R, out float3 t) {
     float* vm = viewmats + cid * 16;
     [ForceUnroll]
     for (int r = 0; r < 3; r++) {
-        c.R[r] = float3(vm[4 * r + 0], vm[4 * r + 1], vm[4 * r + 2]);
-        c.t[r] = vm[4 * r + 3];
+        R[r] = float3(vm[4 * r + 0], vm[4 * r + 1], vm[4 * r + 2]);
+        t[r] = vm[4 * r + 3];
     }
+}
+
+[ForceInline]
+PbCamera<D> pb_load_camera<D : ICameraDistortion>(
+    float* viewmats, float4* intrins, float* dist_coeffs, uint cid) {
+    PbCamera<D> c;
+    pb_load_viewmat(viewmats, cid, c.R, c.t);
     c.intrin = intrins[cid];
     load_dist_coeffs<D>(dist_coeffs, cid, c.dist);
     return c;
@@ -141,26 +146,22 @@ void pb_vjp_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
         g.v_opacity, g.v_R, g.v_t);
 }
 
-// Colour VJP with the value-quant bit depth folded from kShValueBits
-// (generic args must be parse-time constants; the branch folds away).
+// Colour VJP depends only on (R, t), not camera model or distortion tier.
 [ForceInline]
-void pb_color_vjp<D : ICameraDistortion>(PbSplat s, PbCamera<D> c,
-                                         ColorRow row, int sb_base,
-                                         float3 v_rgb, inout PbGrads g) {
+void pb_color_vjp_rt(PbSplat s, float3x3 R, float3 t, ColorRow row,
+                     int sb_base, float3 v_rgb, inout PbGrads g) {
     if (kShValueBits == 8)
-        color_vjp<8>(kShDegree, kSbLobes, sb_base, s.mean, c.R, c.t, s.dc,
-                     row, v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R,
-                     g.v_t);
+        color_vjp<8>(kShDegree, kSbLobes, sb_base, s.mean, R, t, s.dc, row,
+                     v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R, g.v_t);
     else if (kShValueBits == 16)
-        color_vjp<16>(kShDegree, kSbLobes, sb_base, s.mean, c.R, c.t, s.dc,
-                      row, v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R,
-                      g.v_t);
+        color_vjp<16>(kShDegree, kSbLobes, sb_base, s.mean, R, t, s.dc, row,
+                      v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R, g.v_t);
     else
-        color_vjp<0>(kShDegree, kSbLobes, sb_base, s.mean, c.R, c.t, s.dc,
-                     row, v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R,
-                     g.v_t);
+        color_vjp<0>(kShDegree, kSbLobes, sb_base, s.mean, R, t, s.dc, row,
+                     v_rgb, g.v_dc, g.v_sh, g.v_sb, g.v_mean, g.v_R, g.v_t);
 }
 
+#ifdef SS_PB_SCATTER
 // ---- CAS scatter helpers (mirror atomicAddFVec / the atomic SH writes) ----
 
 [ForceInline]
@@ -218,3 +219,4 @@ void pb_scatter_viewmat(float* v_viewmats, uint cid, float3x3 v_R,
     atomic_add_f32(dst + 1 * 4 + 3, v_t.y);
     atomic_add_f32(dst + 2 * 4 + 3, v_t.z);
 }
+#endif
