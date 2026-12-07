@@ -865,14 +865,11 @@ static std::map<std::string, float> _engine_loss(
     // Skipped under a blend: the blend backward applies it instead, on the
     // composite rather than on this pre-blend buffer.
     if (!fused && overexposure_reg_weight != 0.0f && !engine().background.enabled) {
-        // Both buffers are in the splat working color space here. Whose
-        // values v_render_rgb is the gradient OF is what picks between them:
-        // the color-space bwd hook does not re-point fwd.renders.rgb.
+        // Every stage hook has run, so v_render_rgb is the gradient of the
+        // raw render. fwd.renders.rgb may already be a stage's output.
         TorchTensorView rgb_t =
-            engine().ppisp.cur_run_before_color_space
-                ? _engine_image_view(engine().ppisp.fwd_pre, PixelFormat::F32)
-            : engine().color_space.splat_enabled
-                ? _engine_image_view(engine().color_space.fwd_pre, PixelFormat::F32)
+            engine().fwd.raw_rgb.data_ptr() != nullptr
+                ? _engine_image_view(engine().fwd.raw_rgb, PixelFormat::F32)
                 : render_rgb;
         DeviceTensor3D<float3> v_rgb_t(pixel_grads.v_render_rgb);
         overexposure_grad_add(rgb_t, overexposure_reg_weight, v_rgb_t);

@@ -160,13 +160,16 @@ bool source_project_skewed(float p[kSourceMaxParams], float3 ray, out float2 uv)
     } else {
         float r = length(ray.xy);
         float theta = atan2(r, ray.z);
-        float k;
-        if (base == kSkewBaseFisheye)
-            k = theta < 1e-3f ? (1.0f - theta*theta/3.0f) / ray.z : theta / r;
-        else
-            k = r < 1e-6f ? (1.0f - theta*theta/24.0f) / ray.z
-                          : (2.0f * sin(0.5f * theta)) / r;
-        q = ray.xy * k;
+        if (theta < 1e-3f && ray.z > 0.0f) {
+            float c = (base == kSkewBaseFisheye) ? (1.0f / 3.0f) : 0.375f;
+            q = ray.xy * ((1.0f - c * theta * theta) / ray.z);
+        } else if (r <= 1e-30f) {
+            q = float2((base == kSkewBaseFisheye) ? 3.14159265f : 2.0f, 0.0f);
+        } else {
+            float k = (base == kSkewBaseFisheye) ? (theta / r)
+                                                 : ((2.0f * sin(0.5f * theta)) / r);
+            q = ray.xy * k;
+        }
     }
     float u = q.x, v = q.y, r2 = u*u + v*v;
     float dx, dy;

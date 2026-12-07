@@ -2,6 +2,7 @@
 
 #include "data/DataManager.h"  // complete type needed for unique_ptr<DataManager> dtor
 #include "engine/Engine.h"
+#include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
 
 EngineState::EngineState()  = default;
@@ -22,5 +23,7 @@ void engine_reset() {
     // (and resized) by the next scene's engine_* init calls.
     engine() = EngineState{};
     engine_scenes_forget();
+    engine_data_manager_reset();
+    engine_step_timing_reset();
     freeAllDeviceMemory();
 }

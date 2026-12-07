@@ -17,6 +17,14 @@
 
 
 static int _val_fetched_index = -1;
+static DecodedBatch _preview_batch;
+static int _preview_fetched = -1;
+
+void engine_data_manager_reset() {
+    _val_fetched_index = -1;
+    _preview_fetched = -1;
+    _preview_batch = DecodedBatch{};
+}
 
 void engine_setup_data_manager(
     DataManagerConfig         cfg,
@@ -45,7 +53,7 @@ void engine_setup_data_manager(
 {
     // Drop the existing manager first so its scheduler / worker threads are
     // joined before we begin spinning up new ones.
-    _val_fetched_index = -1;
+    engine_data_manager_reset();
     engine().val_dm.reset();
     engine().dm.reset();
     engine().gt_mean_luma.clear();
@@ -660,14 +668,11 @@ int engine_preview_forward(int index, std::string primitive, int sh_degree,
             "engine_preview_forward: DataManager not configured -- call "
             "engine_setup_data_manager(...) first.");
 
-    // Static: the buffers the views point into must outlive the forward, and
-    // a preview is one call at a time under the engine mutex. Later passes of
-    // one image re-render what pass 0 fetched.
-    static DecodedBatch b;
-    static int fetched = -1;
-    if (pass <= 0 || fetched != index) {
+    // File-static: buffers outlive the forward; cleared by engine_reset().
+    DecodedBatch& b = _preview_batch;
+    if (pass <= 0 || _preview_fetched != index) {
         engine().dm->fetch_one((int32_t)index, b);
-        fetched = index;
+        _preview_fetched = index;
     }
     const int passes = std::max<int>(1, (int)b.face_passes.size());
     if (out_passes) *out_passes = passes;

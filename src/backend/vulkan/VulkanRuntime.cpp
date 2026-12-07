@@ -598,6 +598,7 @@ void staged_upload_sync(const ResolvedPtr& dst, const void* src,
         vk::record_and_wait([&](VkCommandBuffer cb) {
             VkBufferCopy c{reg.offset, dst.offset + done, n};
             timed_copy(cb, reg.buffer, dst.alloc.buffer, c);
+            vk::stream_barrier(cb);
         });
         done += n;
     }
@@ -712,6 +713,7 @@ void memcpy_sync(void* dst, const void* src, size_t bytes, MemcpyKind kind) {
         vk::record_and_wait([&](VkCommandBuffer cb) {
             VkBufferCopy c{s.offset, d.offset, bytes};
             timed_copy(cb, s.alloc.buffer, d.alloc.buffer, c);
+            vk::stream_barrier(cb);
         });
     } else if (dst_dev) {
         if (s.known) {  // pinned source: direct buffer-to-buffer copy
@@ -720,6 +722,7 @@ void memcpy_sync(void* dst, const void* src, size_t bytes, MemcpyKind kind) {
             vk::record_and_wait([&](VkCommandBuffer cb) {
                 VkBufferCopy c{s.offset, d.offset, bytes};
                 timed_copy(cb, s.alloc.buffer, d.alloc.buffer, c);
+                vk::stream_barrier(cb);
             });
         } else {
             staged_upload_sync(d, src, bytes);

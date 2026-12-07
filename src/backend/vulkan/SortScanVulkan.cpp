@@ -65,7 +65,8 @@ bool span_ok(int64_t num_items, size_t elem_bytes, const char* what) {
 
 bool subgroup_ok() {
     const auto& caps = vk::Context::get().caps();
-    if (caps.subgroup_size < kMinSubgroup) {
+    const uint32_t sg = caps.subgroup_force ? caps.subgroup_force : caps.subgroup_size;
+    if (sg < kMinSubgroup) {
         vk::set_error("SortScan: device subgroup size < 8 is unsupported",
                       VK_SUCCESS);
         return false;

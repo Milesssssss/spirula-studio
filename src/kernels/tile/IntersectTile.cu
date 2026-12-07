@@ -840,7 +840,7 @@ std::tuple<
 
     intersect_check_image_size(image_width, image_height);
 
-    const bool exact = footprint.means != nullptr;
+    const bool exact = footprint.means != nullptr && total_count > 0;
     if (exact && ellipse.data == nullptr)
         throw std::runtime_error("tile intersect: exact footprints read the opacity from the screen rows");
     FootprintDevice fp;

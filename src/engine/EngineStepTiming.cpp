@@ -49,6 +49,12 @@ void engine_step_timing_arm() {
     t.used = 0;
 }
 
+void engine_step_timing_reset() {
+    StageTiming& t = timing();
+    t.armed = false;
+    t.used = 0;
+}
+
 double engine_step_timing_read() {
     StageTiming& t = timing();
     if (!t.armed) return -1.0;

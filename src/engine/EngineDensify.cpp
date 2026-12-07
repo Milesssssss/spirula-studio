@@ -698,7 +698,7 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
         const char* v = spirula::env("VISIT_LOG");
         return v && *v && v[0] != '0';
     }();
-    if (do_densify && log_visit && dv_visit.data_ptr() != nullptr) {
+    if (do_densify && log_visit && dv_visit.data_ptr() != nullptr && cur_num_splats > 0) {
         std::vector<uint32_t> h((size_t)cur_num_splats);
         backend::memcpy_sync(h.data(), dv_visit.data_ptr(),
                              h.size() * sizeof(uint32_t), backend::MemcpyKind::DeviceToHost);

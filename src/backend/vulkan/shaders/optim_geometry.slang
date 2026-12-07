@@ -223,6 +223,8 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             v_quat = float4(0.0f);
             v_opac = 0.0f;
         }
+        // Defer parameter and zero_grad writes past the last read of pre-update
+        // values (MoltenVK SPIRV-Cross forwards PhysicalStorageBuffer loads).
         v_scale += p.grad_scale * float3(gd_scale[0], gd_scale[1],
                                          gd_scale[2]);
         v_quat += p.grad_scale * float4(gd_quat[0], gd_quat[1], gd_quat[2],
@@ -230,22 +232,9 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         v_opac += p.grad_scale * gd_opac[0];
         if (p.has_auxiliary_opacities != 0)
             v_opac += p.grad_scale * p.auxiliary_opacities[gid];
-        if (kZeroGrad != 0) {
-            if ((kGqMask & 4) == 0) {
-                p.v_scales[3 * gid] = 0.0f;
-                p.v_scales[3 * gid + 1] = 0.0f;
-                p.v_scales[3 * gid + 2] = 0.0f;
-            }
-            if ((kGqMask & 2) == 0) {
-                p.v_quats[4 * gid] = 0.0f;
-                p.v_quats[4 * gid + 1] = 0.0f;
-                p.v_quats[4 * gid + 2] = 0.0f;
-                p.v_quats[4 * gid + 3] = 0.0f;
-            }
-            if ((kGqMask & 8) == 0) p.v_opacities[gid] = 0.0f;
-        }
 
         // update scales
+        float3 new_scale;
         {
             float g1[3], g2[3];
             oq_state_read<3>(kNonShQuant != 0, p.nq_scales_packed,
@@ -264,14 +253,11 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             }
             float3 g1v = float3(g1[0], g1[1], g1[2]);
             float3 g2v = float3(g2[0], g2[1], g2[2]);
-            float3 new_scale = scale - lr_scales * g1v /
-                                           (oq_sqrt3(g2v * ibc2) +
-                                            float3(kAdamEps));
+            new_scale = scale - lr_scales * g1v /
+                                    (oq_sqrt3(g2v * ibc2) +
+                                     float3(kAdamEps));
             // 2DGS: z stays at or below the disc, so a collapsed disc reads as dead.
             if (p.surfel != 0) new_scale.z = min(new_scale.z, max(new_scale.x, new_scale.y));
-            p.scales[3 * gid] = new_scale.x;
-            p.scales[3 * gid + 1] = new_scale.y;
-            p.scales[3 * gid + 2] = new_scale.z;
             if (kNonShQuant != 0) {
                 [ForceUnroll]
                 for (int i = 0; i < 3; i++) {
@@ -289,6 +275,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         }
 
         // update quats (Riemannian)
+        float4 new_quat;
         {
             v_quat -= dot(quat, v_quat) * quat;
             float g1[4], g2[4];
@@ -303,13 +290,9 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             }
             float4 g1v = float4(g1[0], g1[1], g1[2], g1[3]);
             float4 g2v = float4(g2[0], g2[1], g2[2], g2[3]);
-            float4 new_quat = normalize(
+            new_quat = normalize(
                 quat - lr_quats * g1v /
                            (oq_sqrt4(g2v * ibc2) + float4(kAdamEps)));
-            p.quats[4 * gid] = new_quat.x;
-            p.quats[4 * gid + 1] = new_quat.y;
-            p.quats[4 * gid + 2] = new_quat.z;
-            p.quats[4 * gid + 3] = new_quat.w;
             if (kNonShQuant != 0) {
                 [ForceUnroll]
                 for (int i = 0; i < 4; i++) {
@@ -327,6 +310,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         }
 
         // update opacities
+        float new_opac;
         {
             float g1[1], g2[1];
             oq_state_read<1>(kNonShQuant != 0, p.nq_opacities_packed,
@@ -334,10 +318,9 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                              p.g2_opacities, block_id, gid, g1, g2);
             g1[0] = kGeoBeta1 * g1[0] + (1.0f - kGeoBeta1) * v_opac;
             g2[0] = kGeoBeta2 * g2[0] + (1.0f - kGeoBeta2) * v_opac * v_opac;
-            float new_opac = opac - lr_opacs * g1[0] /
-                                        (sqrt(max(g2[0] * ibc2, 0.0f)) +
-                                         kAdamEps);
-            p.opacities[gid] = new_opac;
+            new_opac = opac - lr_opacs * g1[0] /
+                                  (sqrt(max(g2[0] * ibc2, 0.0f)) +
+                                   kAdamEps);
             if (kNonShQuant != 0) {
                 nq_g1_opac[0] = g1[0];
                 nq_g2_opac[0] = g2[0];
@@ -349,6 +332,7 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
         }
 
         // update means (optionally scale-agnostic)
+        float3 new_mean;
         {
             float3 mean = float3(p.means[3 * gid], p.means[3 * gid + 1],
                                  p.means[3 * gid + 2]);
@@ -358,11 +342,6 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                               gd_mean);
             float3 v_mean = p.grad_scale * float3(gd_mean[0], gd_mean[1],
                                                   gd_mean[2]);
-            if (kZeroGrad != 0 && (kGqMask & 1) == 0) {
-                p.v_means[3 * gid] = 0.0f;
-                p.v_means[3 * gid + 1] = 0.0f;
-                p.v_means[3 * gid + 2] = 0.0f;
-            }
             float4 projective_state = float4(0);
             float3 projective_anchor = float3(0), projective_camera = float3(0);
             float projective_gradient = 0;
@@ -417,12 +396,9 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
             }
             float3 g1v = float3(g1[0], g1[1], g1[2]);
             float3 g2v = float3(g2[0], g2[1], g2[2]);
-            float3 new_mean = mean - lr_means * g1v /
-                                         (oq_sqrt3(g2v * ibc2) +
-                                          float3(kAdamEps));
-            p.means[3 * gid] = new_mean.x;
-            p.means[3 * gid + 1] = new_mean.y;
-            p.means[3 * gid + 2] = new_mean.z;
+            new_mean = mean - lr_means * g1v /
+                                  (oq_sqrt3(g2v * ibc2) +
+                                   float3(kAdamEps));
             if (kNonShQuant != 0) {
                 [ForceUnroll]
                 for (int i = 0; i < 3; i++) {
@@ -438,16 +414,11 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                 }
             }
             if (projective_active) {
-                float3 updated_mean = new_mean;
-                float3 updated_scale = float3(p.scales[3*gid],p.scales[3*gid+1],p.scales[3*gid+2]);
                 projective_depth_update(projective_anchor,projective_camera,p.depth_lr,p.depth_angular_lr,
                     p.depth_photo != 0,p.depth_relative != 0,projective_gradient,p.depth_information[gid],
-                    projective_state,updated_mean,updated_scale,p.depth_has_bound != 0 ? p.depth_angular_bound[gid] : -1.f);
-                p.means[3*gid] = updated_mean.x; p.means[3*gid+1] = updated_mean.y; p.means[3*gid+2] = updated_mean.z;
-                p.scales[3*gid] = updated_scale.x; p.scales[3*gid+1] = updated_scale.y; p.scales[3*gid+2] = updated_scale.z;
+                    projective_state,new_mean,new_scale,p.depth_has_bound != 0 ? p.depth_angular_bound[gid] : -1.f);
                 p.depth_states[gid] = projective_state;
             }
-
         }
 
         // update features_dc (only under kNonShQuant; the fp32 path keeps
@@ -462,11 +433,6 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                               gd_dc);
             float3 v_dc = p.grad_scale * float3(gd_dc[0], gd_dc[1],
                                                 gd_dc[2]);
-            if (kZeroGrad != 0 && (kGqMask & 16) == 0) {
-                p.v_features_dc[3 * gid] = 0.0f;
-                p.v_features_dc[3 * gid + 1] = 0.0f;
-                p.v_features_dc[3 * gid + 2] = 0.0f;
-            }
             // L1-shrinkage DC color regularization (mirrors the fp32 path's
             // fused_adam_step l2_reg + offset = 0.5/kSh0).
             const float dc_off = 0.5f / kGeoSh0;
@@ -523,6 +489,43 @@ void fused_optim_3dgs_geometry(uint3 wg: SV_GroupID,
                 nq_g2_dc[i] = g2[i];
             }
             oq_accum_us<3>(g1, g2, nq_mm_dc);
+            if (kZeroGrad != 0 && (kGqMask & 16) == 0) {
+                p.v_features_dc[3 * gid] = 0.0f;
+                p.v_features_dc[3 * gid + 1] = 0.0f;
+                p.v_features_dc[3 * gid + 2] = 0.0f;
+            }
+        }
+
+        // Write updated geometry params and zero grads after last pre-update read.
+        p.scales[3 * gid] = new_scale.x;
+        p.scales[3 * gid + 1] = new_scale.y;
+        p.scales[3 * gid + 2] = new_scale.z;
+        p.quats[4 * gid] = new_quat.x;
+        p.quats[4 * gid + 1] = new_quat.y;
+        p.quats[4 * gid + 2] = new_quat.z;
+        p.quats[4 * gid + 3] = new_quat.w;
+        p.opacities[gid] = new_opac;
+        p.means[3 * gid] = new_mean.x;
+        p.means[3 * gid + 1] = new_mean.y;
+        p.means[3 * gid + 2] = new_mean.z;
+        if (kZeroGrad != 0) {
+            if ((kGqMask & 4) == 0) {
+                p.v_scales[3 * gid] = 0.0f;
+                p.v_scales[3 * gid + 1] = 0.0f;
+                p.v_scales[3 * gid + 2] = 0.0f;
+            }
+            if ((kGqMask & 2) == 0) {
+                p.v_quats[4 * gid] = 0.0f;
+                p.v_quats[4 * gid + 1] = 0.0f;
+                p.v_quats[4 * gid + 2] = 0.0f;
+                p.v_quats[4 * gid + 3] = 0.0f;
+            }
+            if ((kGqMask & 8) == 0) p.v_opacities[gid] = 0.0f;
+            if ((kGqMask & 1) == 0) {
+                p.v_means[3 * gid] = 0.0f;
+                p.v_means[3 * gid + 1] = 0.0f;
+                p.v_means[3 * gid + 2] = 0.0f;
+            }
         }
     }  // inside
 

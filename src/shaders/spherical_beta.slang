@@ -37,10 +37,10 @@ float3 sb_axis(float theta, float phi) {
 // One lobe at unit `dir`; tpb = (theta, phi, beta).
 [ForceInline]
 float3 sb_lobe_color(float3 dir, float3 rgb, float3 tpb) {
-    float d = dot(dir, sb_axis(tpb.x, tpb.y));
+    float d = min(dot(dir, sb_axis(tpb.x, tpb.y)), 1.0f);
     if (!(d > 0.0f))
         return float3(0.0f);
-    return pow(d, 4.0f * exp(tpb.z)) * sb_softplus3(rgb);
+    return pow(d, 4.0f * exp(min(tpb.z, 80.0f))) * sb_softplus3(rgb);
 }
 
 // Adds one lobe's gradients; v_dir is with respect to the unit direction.
@@ -52,12 +52,13 @@ void sb_lobe_vjp(float3 dir, float3 rgb, float3 tpb, float3 v_color,
     float st = sin(tpb.x), ct = cos(tpb.x);
     float sp = sin(tpb.y), cp = cos(tpb.y);
     float3 axis = float3(st * cp, st * sp, ct);
-    float d = dot(dir, axis);
+    float d = min(dot(dir, axis), 1.0f);
     if (!(d > 0.0f))
         return;
-    float n = 4.0f * exp(tpb.z);
+    float n = 4.0f * exp(min(tpb.z, 80.0f));
     float log_d = log(d);
-    float w = exp(n * log_d);
+    float nl = n * log_d;
+    float w = exp(nl);
     v_rgb += (w * v_color) * sb_softplus3_grad(rgb);
     float s = dot(v_color, sb_softplus3(rgb));
     float log_ds = n < 1.0f ? max(log_d, -6.9077553f) : log_d;
@@ -65,5 +66,5 @@ void sb_lobe_vjp(float3 dir, float3 rgb, float3 tpb, float3 v_color,
     v_dir += g * axis;
     v_tpb.x += g * dot(dir, float3(ct * cp, ct * sp, -st));
     v_tpb.y += g * (dir.y * st * cp - dir.x * st * sp);
-    v_tpb.z += s * w * n * log_d;
+    v_tpb.z += (w > 0.0f && nl > -1e30f) ? (s * w * nl) : 0.0f;
 }

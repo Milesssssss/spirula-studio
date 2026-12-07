@@ -195,7 +195,7 @@ void sv_coeffs_to_color<let num_sv : int>(
 
     float maxdot = dot(sv_sites[0], viewdir);
     [ForceUnroll] for (int i = 1; i < num_sv; i++) {
-        maxdot = dot(sv_sites[i], viewdir);
+        maxdot = max(maxdot, dot(sv_sites[i], viewdir));
     }
 
     float total_w = 0.0;
@@ -361,8 +361,15 @@ float2x3 persp_proj_jac<D : ICameraDistortion>(
 float2 fisheye_proj(float3 p_view) {
     float r = length(p_view.xy);
     float theta = atan2(r, p_view.z);
-    float k = theta < 1e-3 ? (1.0 - theta*theta/3.0) / p_view.z : theta / r;
-    return p_view.xy * k;
+    float2 uv;
+    if (theta < 1e-3f && p_view.z > 0.0f) {
+        uv = p_view.xy * ((1.0f - theta * theta / 3.0f) / p_view.z);
+    } else if (r <= 1e-30f) {
+        uv = float2(3.14159265f, 0.0f);
+    } else {
+        uv = p_view.xy * (theta / r);
+    }
+    return uv;
 }
 
 [ForceInline]
@@ -370,10 +377,15 @@ float2 fisheye_proj(float3 p_view) {
 float2 equisolid_proj(float3 p_view) {
     float r = length(p_view.xy);
     float theta = atan2(r, p_view.z);
-    float k = r < 1e-6
-        ? (1.0 - theta*theta/24.0) / p_view.z
-        : (2.0 * sin(0.5 * theta)) / r;
-    return p_view.xy * k;
+    float2 uv;
+    if (theta < 1e-3f && p_view.z > 0.0f) {
+        uv = p_view.xy * ((1.0f - 0.375f * theta * theta) / p_view.z);
+    } else if (r <= 1e-30f) {
+        uv = float2(2.0f, 0.0f);
+    } else {
+        uv = p_view.xy * ((2.0f * sin(0.5f * theta)) / r);
+    }
+    return uv;
 }
 
 // Value-returning core; see persp_proj_uv for why (slang #11160).

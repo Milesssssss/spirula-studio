@@ -1691,6 +1691,7 @@ public:
             uint8_t b = packed_ptr[idx >> 1];
             q = (idx & 1) ? (float)((b >> 4) & 0x0Fu) : (float)(b & 0x0Fu);
         }
+        if (!q_finite(mm.x) || !q_finite(mm.y)) { mm.x = 0.0f; mm.y = 0.0f; }
         return mm.x + (mm.y - mm.x) * (q * kInvQMax);
     }
 
@@ -1827,6 +1828,7 @@ public:
             const uint16_t* p16 = reinterpret_cast<const uint16_t*>(packed_ptr);
             q = (float)p16[idx];
         }
+        if (!q_finite(mm.x) || !q_finite(mm.y)) { mm.x = 0.0f; mm.y = 0.0f; }
         return mm.x + (mm.y - mm.x) * (q * kInvQMax);
     }
 

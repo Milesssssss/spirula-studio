@@ -43,6 +43,10 @@ void engine_set_checkpoint_writer_gate(std::function<void()> gate);
 // a training step calls it before its forward, so the search starts coarse.
 void engine_bin_tile_claim();
 
+// Reset file-static state outside EngineState across engine_reset().
+void engine_data_manager_reset();
+void engine_step_timing_reset();
+
 // Encodes fp32 colour rows [count, K, 3] as splats [first, first + count) of
 // a packed SH store sized for N, AoS or FPBO (docs/notes/sh-quant-layout.md).
 // A run starts on a 256-splat boundary and ends on one or at N; count < 0 = to N.

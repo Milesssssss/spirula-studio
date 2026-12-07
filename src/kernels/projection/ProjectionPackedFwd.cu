@@ -121,25 +121,28 @@ inline std::tuple<
             mask_bits.data_ptr(), block_counts.data_ptr() \
         )
 
-    #define _DISPATCH(M, D) \
-        if (camera_model == CameraModelType::M && distortion == CameraDistortionType::D) \
-            projection_packed_mask_kernel_wrapper<MaskPrimitive, \
-                CameraModelType::M, CameraDistortionType::D> _LAUNCH_ARGS; else
-    SS_FOR_EACH_FORWARD_CAMERA_VARIANT(_DISPATCH)
-        throw std::runtime_error("Unsupported camera model / distortion tier");
-    #undef _DISPATCH
-    CHECK_DEVICE_ERROR(cudaGetLastError());
+    if (n_blocks > 0) {
+        #define _DISPATCH(M, D) \
+            if (camera_model == CameraModelType::M && distortion == CameraDistortionType::D) \
+                projection_packed_mask_kernel_wrapper<MaskPrimitive, \
+                    CameraModelType::M, CameraDistortionType::D> _LAUNCH_ARGS; else
+        SS_FOR_EACH_FORWARD_CAMERA_VARIANT(_DISPATCH)
+            throw std::runtime_error("Unsupported camera model / distortion tier");
+        #undef _DISPATCH
+        CHECK_DEVICE_ERROR(cudaGetLastError());
+    }
 
     #undef _LAUNCH_ARGS
 
     // prefix sum
     DeviceVector<int32_t> block_scan;
     block_scan.resize(PoolSlot::ProjScan, n_blocks);
-    CUB_WRAPPER(cub::DeviceScan::InclusiveSum,
-        block_counts.data_ptr(), block_scan.data_ptr(), (int)n_blocks);
     int32_t nnz = 0;
-    if (n_blocks > 0)
+    if (n_blocks > 0) {
+        CUB_WRAPPER(cub::DeviceScan::InclusiveSum,
+            block_counts.data_ptr(), block_scan.data_ptr(), (int)n_blocks);
         cudaMemcpy(&nnz, block_scan.data_ptr() + (n_blocks - 1), sizeof(int32_t), cudaMemcpyDeviceToHost);
+    }
 
     // projection
 
@@ -162,14 +165,16 @@ inline std::tuple<
             sh_bounds_stride \
         )
 
-    #define _DISPATCH(M, D) \
-        if (camera_model == CameraModelType::M && distortion == CameraDistortionType::D) \
-            projection_packed_fwd_kernel_wrapper<SplatPrimitive, \
-                CameraModelType::M, CameraDistortionType::D> _LAUNCH_ARGS; else
-    SS_FOR_EACH_FORWARD_CAMERA_VARIANT(_DISPATCH)
-        throw std::runtime_error("Unsupported camera model / distortion tier");
-    #undef _DISPATCH
-    CHECK_DEVICE_ERROR(cudaGetLastError());
+    if (nnz > 0) {
+        #define _DISPATCH(M, D) \
+            if (camera_model == CameraModelType::M && distortion == CameraDistortionType::D) \
+                projection_packed_fwd_kernel_wrapper<SplatPrimitive, \
+                    CameraModelType::M, CameraDistortionType::D> _LAUNCH_ARGS; else
+        SS_FOR_EACH_FORWARD_CAMERA_VARIANT(_DISPATCH)
+            throw std::runtime_error("Unsupported camera model / distortion tier");
+        #undef _DISPATCH
+        CHECK_DEVICE_ERROR(cudaGetLastError());
+    }
 
     #undef _LAUNCH_ARGS
 

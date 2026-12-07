@@ -31,8 +31,8 @@ inline void lobe_color(const float lobe[kLobeFloats], const double dir[3],
                        double out[3]) {
     double a[3];
     axis(lobe[3], lobe[4], a);
-    const double d = dir[0] * a[0] + dir[1] * a[1] + dir[2] * a[2];
-    const double w = d > 0.0 ? std::pow(d, 4.0 * std::exp((double)lobe[5])) : 0.0;
+    const double d = std::fmin(dir[0] * a[0] + dir[1] * a[1] + dir[2] * a[2], 1.0);
+    const double w = d > 0.0 ? std::pow(d, 4.0 * std::exp(std::fmin((double)lobe[5], 80.0))) : 0.0;
     for (int c = 0; c < 3; c++) out[c] = w * softplus(lobe[c]);
 }
 

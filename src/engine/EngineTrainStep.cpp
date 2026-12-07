@@ -104,7 +104,8 @@ StepRender _engine_arm_step_forward(const EngineStepConfig& cfg,
     auto& pp = engine().ppisp;
     pp.cur_run_before_bilagrid = cfg.ppisp.run_before_bilagrid;
     pp.cur_run_before_color_space =
-        cfg.ppisp.run_before_color_space && engine().color_space.splat_enabled;
+        pp.enabled && cfg.ppisp.run_before_color_space &&
+        engine().color_space.splat_enabled;
     pp.forward_pending = image_stages && pp.enabled && pp.cur_run_before_color_space;
     // The fused appearance chain can also take PPISP after the encode, when
     // nothing stands between it and the encode.
@@ -492,6 +493,7 @@ static std::map<std::string, float> _engine_train_step_split_one_per_camera(
     // carry only the LAST sub-batch. Folded here, then re-pointed for densify.
     int64_t N_splats = engine().cur_num_splats;
     DeviceVector<float> accum_weight_sum;
+    bool has_accum = false;
     accum_weight_sum.resize(PoolSlot::EngSubbatchAccumWeightSum,
                             N_splats * accum_lanes(_step_accum_mode(cfg)));
     accum_weight_sum.zero();
@@ -540,6 +542,7 @@ static std::map<std::string, float> _engine_train_step_split_one_per_camera(
         // persistent buffer before raster_bwd overwrites it next iter.
         if (engine().fwd.accum_weight.data_ptr() != nullptr) {
             _fold_accum_weight(accum_weight_sum, N_splats);
+            has_accum = true;
         }
 
         // Aggregate loss values across sub-batches as a mean.
@@ -557,7 +560,8 @@ static std::map<std::string, float> _engine_train_step_split_one_per_camera(
 
     // Reduced across sub-batches the way the unsplit raster_bwd reduces the
     // cameras of one launch: atomicMax, not a sum.
-    engine().fwd.accum_weight = accum_weight_sum;
+    if (has_accum)
+        engine().fwd.accum_weight = accum_weight_sum;
 
     // Single end-of-step optim + densify pass. The splat Adam kernels read
     // grad_scale from engine state and divide the data gradient by B before
@@ -633,6 +637,7 @@ std::map<std::string, float> engine_train_step_hetero(
 
     int64_t N_splats = engine().cur_num_splats;
     DeviceVector<float> accum_weight_sum;
+    bool has_accum = false;
     accum_weight_sum.resize(PoolSlot::EngSubbatchAccumWeightSum,
                             N_splats * accum_lanes(_step_accum_mode(cfg)));
     accum_weight_sum.zero();
@@ -675,6 +680,7 @@ std::map<std::string, float> engine_train_step_hetero(
 
             if (engine().fwd.accum_weight.data_ptr() != nullptr) {
                 _fold_accum_weight(accum_weight_sum, N_splats);
+                has_accum = true;
             }
 
             if (kcam == 0) {
@@ -692,7 +698,8 @@ std::map<std::string, float> engine_train_step_hetero(
     for (auto& [key, val] : agg) val /= (float)total_cams;
 
     // Densify sees the per-splat score maxed across every camera of the step.
-    engine().fwd.accum_weight = accum_weight_sum;
+    if (has_accum)
+        engine().fwd.accum_weight = accum_weight_sum;
 
     engine().optim.skip_grad_zero      = false;
     engine().optim.grad_scale          = 1.0f / (float)total_cams;
@@ -826,6 +833,7 @@ static std::map<std::string, float> _engine_train_step_split_warped(
 
     int64_t N_splats = engine().cur_num_splats;
     DeviceVector<float> accum_weight_sum;
+    bool has_accum = false;
     accum_weight_sum.resize(PoolSlot::EngSubbatchAccumWeightSum,
                             N_splats * accum_lanes(_step_accum_mode(cfg)));
     accum_weight_sum.zero();
@@ -898,6 +906,7 @@ static std::map<std::string, float> _engine_train_step_split_warped(
 
             if (engine().fwd.accum_weight.data_ptr() != nullptr) {
                 _fold_accum_weight(accum_weight_sum, N_splats);
+                has_accum = true;
             }
 
             if (j == 0 && c == 0) {
@@ -913,7 +922,8 @@ static std::map<std::string, float> _engine_train_step_split_warped(
     }
     for (auto& [key, val] : agg) val /= (float)P;
 
-    engine().fwd.accum_weight = accum_weight_sum;
+    if (has_accum)
+        engine().fwd.accum_weight = accum_weight_sum;
 
     // grad_scale = 1/passes, NOT 1/B_post: each pass's loss kernel already
     // normalizes by 1/(cameras*H*W), so summing them over-counts by exactly

@@ -67,6 +67,7 @@ __device__ inline float4 _optim_block_reduce_minmax_f4(float4 mm) {
     mm.z = cg::reduce(warp, mm.z, cg::less<float>());
     mm.w = cg::reduce(warp, mm.w, cg::greater<float>());
     __shared__ float4 shared_reduce[BLOCK_SIZE / WARP_SIZE];
+    __syncthreads();  // prior call's broadcast read (if any) finished
     if (threadIdx.x % WARP_SIZE == 0)
         shared_reduce[threadIdx.x / WARP_SIZE] = mm;
     __syncthreads();

@@ -71,8 +71,10 @@ float scale_reg_2dgs(float2 scales, float max_gauss_ratio, float scale_regulariz
 [ForceInline]
 [Differentiable]
 float mcmc_opacity_reg(float opacity, float mcmc_opacity_reg_weight) {
-    float reg = 1.0 / (1.0 + exp(-opacity));
-    reg = max(reg, 0.5f + 0.25f * opacity);  // prevent vanishing gradient at high opacity
+    // Clamp below exp(-o) overflow so AD never forms (+inf) * (-0) = NaN.
+    float o = max(opacity, -80.0f);
+    float reg = 1.0 / (1.0 + exp(-o));
+    reg = max(reg, 0.5f + 0.25f * o);  // prevent vanishing gradient at high opacity
     return mcmc_opacity_reg_weight * reg;
 }
 
@@ -96,7 +98,7 @@ float mcmc_scale_reg_2dgs(float2 scales, float mcmc_scale_reg_weight) {
 [ForceInline]
 [Differentiable]
 float quat_norm_reg(float4 quat, float quat_norm_reg_weight) {
-    float quat_norm = length(quat);
+    float quat_norm = sqrt(max(dot(quat, quat), 1e-12f));
     float quat_norm_reg = quat_norm - 1.0 - log(quat_norm);
     return quat_norm_reg_weight * quat_norm_reg;
 }

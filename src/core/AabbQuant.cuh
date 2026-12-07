@@ -14,6 +14,11 @@
 __device__ __forceinline__ uint2 aabb16_encode(
     float4 aabb, uint32_t image_width, uint32_t image_height
 ) {
+    // Reject off-screen, empty, and NaN boxes before scaling (W * (65535/W) can
+    // round below 65535 and turn an off-right box into [65534, 65535]).
+    if (!(aabb.x < (float)image_width && aabb.y < (float)image_height &&
+          aabb.z > 0.f && aabb.w > 0.f && aabb.x < aabb.z && aabb.y < aabb.w))
+        return make_uint2(0u, 0u);
     const float sx = SS_AABB16_SCALE(image_width);
     const float sy = SS_AABB16_SCALE(image_height);
     const uint32_t x0 = (uint32_t)fminf(fmaxf(floorf(aabb.x * sx), 0.f), SS_AABB16_Q);

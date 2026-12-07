@@ -101,6 +101,8 @@ float4 oq_block_reduce_mm4(float4 v, uint tid) {
 [ForceInline]
 float2 oq_block_reduce_mm2(float2 v, uint tid) {
     float4 r = oq_block_reduce_mm4(float4(v.x, v.y, 1e30f, -1e30f), tid);
+    if (!_oq_finite(r.x) || !_oq_finite(r.y) || r.x > r.y)
+        return float2(0.0f, 0.0f);
     return float2(r.x, r.y);
 }
 
@@ -416,7 +418,11 @@ void vkq_run_flush_u16(uint* packed, uint c1, uint acc) {
 // ---------------------------------------------------------------------------
 
 [ForceInline]
-float gradq_amp(float2 mm) { return max(abs(mm.x), abs(mm.y)); }
+float gradq_amp(float2 mm) {
+    // A non-finite bound scales to 0 so code 0 still decodes to exactly 0.0f.
+    float a = max(abs(mm.x), abs(mm.y));
+    return _oq_finite(a) ? a : 0.0f;
+}
 
 [ForceInline]
 float gradq_qmax<let BITS : int>() { return BITS == 16 ? 32767.0f : 127.0f; }
@@ -455,6 +461,9 @@ uint gradq_encode1<let BITS : int>(float v, float2 mm) {
     float a = gradq_amp(mm);
     float qmax = gradq_qmax<BITS>();
     float qf = (a > 0.0f) ? _gq_rne(v * (qmax / a)) : 0.0f;
+    // FClamp and OpConvertFToS of a NaN are undefined; 0 * inf must stay 0.
+    if (!_oq_finite(qf))
+        qf = (qf > 0.0f) ? qmax : ((qf < 0.0f) ? -qmax : 0.0f);
     qf = clamp(qf, -qmax, qmax);
     int q = int(qf);
     return uint(q) & (BITS == 16 ? 0xffffu : 0xffu);
@@ -508,10 +517,10 @@ void oq_accum_us<let PRIMS : int>(float g1[PRIMS], float g2[PRIMS],
     [ForceUnroll]
     for (int i = 0; i < PRIMS; i++) {
         float2 us = qadam_g1g2_to_us(g1[i], g2[i]);
-        mm.x = min(mm.x, us.x);
-        mm.y = max(mm.y, us.x);
-        mm.z = min(mm.z, us.y);
-        mm.w = max(mm.w, us.y);
+        mm.x = _oq_min(mm.x, us.x);
+        mm.y = _oq_max(mm.y, us.x);
+        mm.z = _oq_min(mm.z, us.y);
+        mm.w = _oq_max(mm.w, us.y);
     }
 }
 

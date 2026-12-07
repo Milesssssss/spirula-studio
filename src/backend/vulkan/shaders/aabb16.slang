@@ -9,6 +9,11 @@
 // stays empty and every edge lands inside the quantized range.
 [ForceInline]
 uint2 aabb16_encode(float4 aabb, uint image_width, uint image_height) {
+    // Reject off-screen, empty, and NaN boxes before scaling (avoids both
+    // W * (65535/W) < 65535 false non-empty boxes and SPIR-V FClamp(NaN) UB).
+    if (!(aabb.x < float(image_width) && aabb.y < float(image_height) &&
+          aabb.z > 0.0f && aabb.w > 0.0f && aabb.x < aabb.z && aabb.y < aabb.w))
+        return uint2(0u, 0u);
     float sx = SS_AABB16_SCALE(image_width);
     float sy = SS_AABB16_SCALE(image_height);
     uint x0 = uint(clamp(floor(aabb.x * sx), 0.0f, SS_AABB16_Q));

@@ -49,8 +49,10 @@ struct Codec {
     static constexpr float kQMax    = (BITS == 16) ? 32767.0f : 127.0f;
     static constexpr float kInvQMax = 1.0f / kQMax;
 
+    // A non-finite bound scales to 0 so code 0 still decodes to exactly 0.0f.
     __device__ static inline float amplitude(float2 mm) {
-        return fmaxf(fabsf(mm.x), fabsf(mm.y));
+        float a = fmaxf(fabsf(mm.x), fabsf(mm.y));
+        return isfinite(a) ? a : 0.0f;
     }
 
     __device__ static inline float decode1(
@@ -64,6 +66,8 @@ struct Codec {
     __device__ static inline SignedT encode1_code(float v, float2 mm) {
         float a = amplitude(mm);
         float qf = (a > 0.0f) ? rintf(v * (kQMax / a)) : 0.0f;
+        // kQMax / a overflows for a < kQMax / FLT_MAX; 0 * inf must stay 0.
+        if (isnan(qf)) qf = 0.0f;
         qf = fminf(fmaxf(qf, -kQMax), kQMax);
         return (SignedT)qf;
     }
@@ -129,7 +133,8 @@ __device__ inline float2 block_reduce_minmax_f2(float2 mm) {
     if (threadIdx.x < BLOCK_SIZE / WARP_SIZE)
         stage[threadIdx.x] = mm;
     __syncthreads();
-    return stage[threadIdx.x / WARP_SIZE];
+    float2 r = stage[threadIdx.x / WARP_SIZE];
+    return (r.x <= r.y) ? r : float2{0.0f, 0.0f};
 }
 
 }  // namespace gradq

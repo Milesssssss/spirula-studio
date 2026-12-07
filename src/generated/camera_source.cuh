@@ -107,29 +107,53 @@ inline __device__ bool source_project(int model_id_0, FixedArray<float, 16>  par
                     float r_0 = length_0(_S17);
                     float _S18 = ray_0.z;
                     float theta_0 = (F32_atan2((r_0), (_S18)));
-                    if(base_0 == int(1))
+                    if(theta_0 < 0.00100000004749745f)
                     {
-                        if(theta_0 < 0.00100000004749745f)
-                        {
-                            dx_0 = (1.0f - theta_0 * theta_0 / 3.0f) / _S18;
-                        }
-                        else
-                        {
-                            dx_0 = theta_0 / r_0;
-                        }
+                        _S7 = _S18 > 0.0f;
                     }
                     else
                     {
-                        if(r_0 < 9.99999997475242708e-07f)
+                        _S7 = false;
+                    }
+                    if(_S7)
+                    {
+                        if(base_0 == int(1))
                         {
-                            dx_0 = (1.0f - theta_0 * theta_0 / 24.0f) / _S18;
+                            dx_0 = 0.3333333432674408f;
                         }
                         else
                         {
-                            dx_0 = 2.0f * (F32_sin((0.5f * theta_0))) / r_0;
+                            dx_0 = 0.375f;
+                        }
+                        a_0 = _S17 * make_float2 ((1.0f - dx_0 * theta_0 * theta_0) / _S18);
+                    }
+                    else
+                    {
+                        if(r_0 <= 1.00000000317107685e-30f)
+                        {
+                            if(base_0 == int(1))
+                            {
+                                dx_0 = 3.14159274101257324f;
+                            }
+                            else
+                            {
+                                dx_0 = 2.0f;
+                            }
+                            a_0 = make_float2 (dx_0, 0.0f);
+                        }
+                        else
+                        {
+                            if(base_0 == int(1))
+                            {
+                                dx_0 = theta_0 / r_0;
+                            }
+                            else
+                            {
+                                dx_0 = 2.0f * (F32_sin((0.5f * theta_0))) / r_0;
+                            }
+                            a_0 = _S17 * make_float2 (dx_0);
                         }
                     }
-                    a_0 = _S17 * make_float2 (dx_0);
                 }
                 float u_0 = a_0.x;
                 float v_0 = a_0.y;
@@ -388,29 +412,53 @@ inline __device__ bool source_project(int model_id_0, FixedArray<float, 16>  par
                         float r_4 = length_0(_S41);
                         float _S42 = _S38.z;
                         float theta_1 = (F32_atan2((r_4), (_S42)));
-                        if(base_1 == int(1))
+                        if(theta_1 < 0.00100000004749745f)
                         {
-                            if(theta_1 < 0.00100000004749745f)
-                            {
-                                dx_0 = (1.0f - theta_1 * theta_1 / 3.0f) / _S42;
-                            }
-                            else
-                            {
-                                dx_0 = theta_1 / r_4;
-                            }
+                            _S7 = _S42 > 0.0f;
                         }
                         else
                         {
-                            if(r_4 < 9.99999997475242708e-07f)
+                            _S7 = false;
+                        }
+                        if(_S7)
+                        {
+                            if(base_1 == int(1))
                             {
-                                dx_0 = (1.0f - theta_1 * theta_1 / 24.0f) / _S42;
+                                dx_0 = 0.3333333432674408f;
                             }
                             else
                             {
-                                dx_0 = 2.0f * (F32_sin((0.5f * theta_1))) / r_4;
+                                dx_0 = 0.375f;
+                            }
+                            a_0 = _S41 * make_float2 ((1.0f - dx_0 * theta_1 * theta_1) / _S42);
+                        }
+                        else
+                        {
+                            if(r_4 <= 1.00000000317107685e-30f)
+                            {
+                                if(base_1 == int(1))
+                                {
+                                    dx_0 = 3.14159274101257324f;
+                                }
+                                else
+                                {
+                                    dx_0 = 2.0f;
+                                }
+                                a_0 = make_float2 (dx_0, 0.0f);
+                            }
+                            else
+                            {
+                                if(base_1 == int(1))
+                                {
+                                    dx_0 = theta_1 / r_4;
+                                }
+                                else
+                                {
+                                    dx_0 = 2.0f * (F32_sin((0.5f * theta_1))) / r_4;
+                                }
+                                a_0 = _S41 * make_float2 (dx_0);
                             }
                         }
-                        a_0 = _S41 * make_float2 (dx_0);
                     }
                     float u_1 = a_0.x;
                     float v_1 = a_0.y;
@@ -671,29 +719,53 @@ inline __device__ bool source_project(int model_id_0, FixedArray<float, 16>  par
                         float r_8 = length_0(_S76);
                         float _S77 = _S73.z;
                         float theta_2 = (F32_atan2((r_8), (_S77)));
-                        if(base_2 == int(1))
+                        if(theta_2 < 0.00100000004749745f)
                         {
-                            if(theta_2 < 0.00100000004749745f)
-                            {
-                                dx_0 = (1.0f - theta_2 * theta_2 / 3.0f) / _S77;
-                            }
-                            else
-                            {
-                                dx_0 = theta_2 / r_8;
-                            }
+                            _S7 = _S77 > 0.0f;
                         }
                         else
                         {
-                            if(r_8 < 9.99999997475242708e-07f)
+                            _S7 = false;
+                        }
+                        if(_S7)
+                        {
+                            if(base_2 == int(1))
                             {
-                                dx_0 = (1.0f - theta_2 * theta_2 / 24.0f) / _S77;
+                                dx_0 = 0.3333333432674408f;
                             }
                             else
                             {
-                                dx_0 = 2.0f * (F32_sin((0.5f * theta_2))) / r_8;
+                                dx_0 = 0.375f;
+                            }
+                            b_0 = _S76 * make_float2 ((1.0f - dx_0 * theta_2 * theta_2) / _S77);
+                        }
+                        else
+                        {
+                            if(r_8 <= 1.00000000317107685e-30f)
+                            {
+                                if(base_2 == int(1))
+                                {
+                                    dx_0 = 3.14159274101257324f;
+                                }
+                                else
+                                {
+                                    dx_0 = 2.0f;
+                                }
+                                b_0 = make_float2 (dx_0, 0.0f);
+                            }
+                            else
+                            {
+                                if(base_2 == int(1))
+                                {
+                                    dx_0 = theta_2 / r_8;
+                                }
+                                else
+                                {
+                                    dx_0 = 2.0f * (F32_sin((0.5f * theta_2))) / r_8;
+                                }
+                                b_0 = _S76 * make_float2 (dx_0);
                             }
                         }
-                        b_0 = _S76 * make_float2 (dx_0);
                     }
                     float u_2 = b_0.x;
                     float v_2 = b_0.y;
