@@ -54,9 +54,9 @@ MODULES = {
         " edge filters, scatter utilities.",
     ),
     "Loss.h": (
-        ["kernels/loss/FusedSSIM.cuh", "kernels/loss/PerPixelLoss.cuh", "kernels/loss/PerSplatLoss.cuh",
+        ["kernels/loss/FusedSSIM.cuh", "kernels/loss/PerPixelLoss.cuh",
          "kernels/loss/PcaReg.cuh"],
-        "Fused SSIM, multi-scale per-pixel losses, per-splat losses, the"
+        "Fused SSIM, multi-scale per-pixel losses, the"
         " local-PCA neighbourhood regularizer.",
     ),
     "Background.h": (
@@ -66,8 +66,8 @@ MODULES = {
         " spherical Voronoi.",
     ),
     "Bilagrid.h": (
-        ["kernels/bilagrid/BilagridUtils.cuh", "kernels/bilagrid/BilagridBindings.h"],
-        "Bilateral-grid utilities and the sample/TV-loss/fused-Adam launcher"
+        ["kernels/bilagrid/BilagridBindings.h"],
+        "Bilateral-grid sample/TV-loss/fused-Adam launcher"
         " family.",
     ),
     "Visualizer.h": (

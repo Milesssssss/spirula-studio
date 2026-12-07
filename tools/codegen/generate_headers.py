@@ -96,12 +96,10 @@ HEADER_SOURCES = dict([
          "BackgroundSphericalHarmonics.cu"),
     _fam("kernels/background", "BackgroundSphericalVoronoi",
          "BackgroundSphericalVoronoi.cu"),
-    _fam("kernels/loss", "PerSplatLoss", "PerSplatLoss.cu"),
     _fam("kernels/loss", "PerPixelLoss", "PerPixelLoss.cu"),
     _fam("kernels/loss", "FusedSSIM", "FusedSSIM.cu"),
     _fam("kernels/loss", "PcaReg", "PcaReg.cu"),
     _fam("kernels/visualize", "Visualizer", "Visualizer.cu"),
-    _fam("kernels/bilagrid", "BilagridUtils", "BilagridUtils.cu"),
 
     # Types only; the kernels live in the Fwd/Bwd headers below.
     _fam("kernels/projection", "Projection"),
@@ -120,13 +118,8 @@ HEADER_SOURCES = dict([
 
     # Optimizer variants, split by function.
     _fam("kernels/optim", "Optimizer",
-         "TensorSetZero.cu",           # set_zero_tensor
-         "AdamOptim.cu",               # Adam (incl. multi/stepped/8-bit/quat)
-         "NewtonOptim.cu",
-         "ScaleAgnosticMeanOptim.cu",
          "FusedGeometryOptim.cu",
          "FusedAppearanceOptim.cu",
-         "TrustRegion3DGS2Optim.cu",   # 3DGS^2-TR family
          "ColorOptim.cu"),             # linear-RGB / trust-region RGB + SH
     _fam("kernels/optim", "FusedProjectionBwdOptim", "FusedProjectionBwdOptim.cu"),
 
@@ -149,7 +142,6 @@ HEADER_SOURCES["kernels/pixelwise/PixelWise"] = [
     "kernels/pixelwise/AppearanceChain.cu",   # blend + PPISP + display encode, fused
     "kernels/pixelwise/DepthGeometry.cu",     # depth -> points/normal, depth-normal loss,
                                               #   ray <-> linear depth
-    "kernels/pixelwise/ImageDistort.cu",      # distort / undistort
     "kernels/pixelwise/ImageWarp.cu",         # wide <-> pinhole warps, incl. byte-fused
     "kernels/pixelwise/ImageRedistort.cu",    # resample from an unrepresentable source lens
     "kernels/pixelwise/GtDepthNormalWarp.cu", # GT depth/normal wide -> pinhole warps

@@ -74,7 +74,7 @@ Because of invariant 3, splitting is nearly free:
 # carve the sections out along the // ==== banners, naming each part after
 # what it does -- not after the file it came from:
 #   PixelWise.cu -> ImageConvert.cu, ImageColorOps.cu, DepthGeometry.cu,
-#                   ImageDistort.cu, ImageWarp.cu, GtDepthNormalWarp.cu, Ppisp.cu
+#                   ImageWarp.cu, GtDepthNormalWarp.cu, Ppisp.cu
 # put the shared preamble in <Family>Common.cuh and shared device helpers in a
 # descriptively named header (BilinearSample.cuh), then:
 #   - add the new files to HEADER_SOURCES['PixelWise']
@@ -157,9 +157,8 @@ python3 tools/codegen/generate_vulkan_stubs.py <build-vulkan-dir> <output.cpp>
 
 Link-probes `csrc_portable`'s objects against `libss_backend_vulkan.a`,
 collects undefined C++ symbols, finds each function's declaration in the
-per-kernel `.cuh` headers, and emits one **throwing** definition per function
-(`backend/vulkan/kernels/TrainingStubs.gen.cpp`). This lets the portable
-engine link today and lose stubs one module at a time as ports land.
+per-kernel `.cuh` headers, and emits one **throwing** definition per function.
+This lets the portable engine link today and lose stubs one module at a time as ports land.
 
 Symbols with no header declaration (class methods, templates) are listed in
 the generated file's header comment for manual stubbing in

@@ -7,7 +7,6 @@
 
 #include "kernels/tile/IntersectTile.cuh"
 #include "kernels/background/BackgroundSphericalHarmonics.cuh"
-#include "kernels/loss/PerSplatLoss.cuh"
 #include "kernels/loss/PerPixelLoss.cuh"
 #include "kernels/pixelwise/PixelWise.cuh"
 #include "kernels/loss/FusedSSIM.cuh"
@@ -22,7 +21,6 @@
 #include "kernels/optim/Optimizer.cuh"
 #include "kernels/optim/FusedProjectionBwdOptim.cuh"
 #include "kernels/densify/Densify.cuh"
-#include "kernels/bilagrid/BilagridUtils.cuh"
 #include "kernels/visualize/Visualizer.cuh"
 
 #include "data/DataManager.h"
@@ -202,20 +200,6 @@ std::map<std::string, float> engine_compute_loss_backward(
 bool engine_preview_loss_map(const LossConfig& loss, TorchTensorView out);
 
 // --- Backward from supplied output cotangents (no loss) ---
-//
-// Seeds the rasterization backward with caller-supplied per-pixel cotangents
-// instead of a loss gradient, then runs raster + projection backward.
-// Per-splat grads land in engine().grad.* (read with
-// engine_copy_grads_to_host). The seeds may be host or device pointers
-// (backend::MemcpyKind::Auto auto-detects). forward_3dgs must have run
-// first. The 3dgs / mip path does not accumulate a viewmats gradient
-// (projection bwd is called with v_viewmats = null).
-void engine_backward_from_render_grad(
-    TorchTensorView v_render_rgb,    // [C, H, W, 3] float32
-    TorchTensorView v_render_depth,  // [C, H, W, 1] float32
-    TorchTensorView v_render_Ts      // [C, H, W, 1] float32
-);
-
 // --- Optimizer step ---
 
 void engine_optim_step(int step, const OptimConfig& cfg);
@@ -645,26 +629,6 @@ void engine_copy_distortion_to_host(
     TorchTensorView out_depth_dist  // [C, H, W, 1] float32, CPU, optional
 );
 
-void engine_copy_splats_to_host(
-    TorchTensorView means,
-    TorchTensorView quats,
-    TorchTensorView scales,
-    TorchTensorView opacities,
-    TorchTensorView features_dc,
-    TorchTensorView features_sh
-);
-
-// Per-splat gradients from the most recent backward. Same layout as
-// engine_copy_splats_to_host; buffers sized to max_num_splats.
-void engine_copy_grads_to_host(
-    TorchTensorView means,
-    TorchTensorView quats,
-    TorchTensorView scales,
-    TorchTensorView opacities,
-    TorchTensorView features_dc,
-    TorchTensorView features_sh
-);
-
 // --- Viewer ---
 
 // One-shot upload of the POST-split camera table (N_post rows, the
@@ -804,9 +768,6 @@ void engine_scenes_forget();
 
 // Pool VRAM breakdown: [(key, used_bytes, cap_bytes), ...]
 std::vector<std::tuple<std::string, size_t, size_t>> engine_get_pool_breakdown();
-// Same, with an authoritative category tag: [(key, category, used, cap), ...]
-std::vector<std::tuple<std::string, std::string, size_t, size_t>>
-engine_get_pool_breakdown_categorized();
 size_t engine_get_scratch_bytes();
 // The most visible and splat-tile pairs one forward has made since the reset,
 // and the splat-tile pairs of the last one.

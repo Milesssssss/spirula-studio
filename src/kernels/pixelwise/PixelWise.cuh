@@ -473,26 +473,6 @@ void linear_depth_to_ray_depth_inplace(
 );
 
 
-void distort_image_tensor(
-    std::string camera_model,
-    std::string distortion,
-    TorchTensorView intrins,            // [B, 4]
-    TorchTensorView dist_coeffs,        // [B, 8]
-    TorchTensorView in_image,           // [B, H, W, C] float
-    TorchTensorView out_image           // [B, H, W, C] float (must be pre-zeroed)
-);
-
-
-void undistort_image_tensor(
-    std::string camera_model,
-    std::string distortion,
-    TorchTensorView intrins,            // [B, 4]
-    TorchTensorView dist_coeffs,        // [B, 8]
-    TorchTensorView in_image,           // [B, H, W, C] float
-    TorchTensorView out_image           // [B, H, W, C] float (must be pre-zeroed)
-);
-
-
 void launch_warp_byte_to_float_wide(
     std::string camera_model,
     std::string distortion,

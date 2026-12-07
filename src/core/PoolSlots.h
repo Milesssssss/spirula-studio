@@ -211,9 +211,6 @@ enum class SaveClass : uint8_t {
   X(RasterBwdVScreen               , "raster_bwd.v_screen",               SplatXPix, Never) \
   X(RasterBwdVWorld                , "raster_bwd.v_world",                Splat    , Never) \
   /* ---- fused proj-bwd scratch ---- */ \
-  X(FusedProjBwdGaussSorted        , "fused_proj_bwd.gauss_sorted",       SplatXPix, Never) \
-  X(FusedProjBwdPerm               , "fused_proj_bwd.perm",               SplatXPix, Never) \
-  X(FusedProjBwdPermSorted         , "fused_proj_bwd.perm_sorted",        SplatXPix, Never) \
   X(FusedProjBwdCamBounds          , "fused_proj_bwd.cam_bounds",         Splat    , Never) \
   /* ---- PCA regularizer (kernels/loss/PcaReg.cu) ---- */ \
   X(PcaRegWork                     , "pca_reg.work",                      Splat    , Never) \
@@ -339,7 +336,6 @@ enum class SaveClass : uint8_t {
   /* ---- misc scratch ---- */ \
   X(PpispVRawLosses                , "ppisp_v_raw_losses",                Other    , Never) \
   X(RdtedMaxDepth                  , "rdted_max_depth",                   Other    , Never) \
-  X(SemiOffloadedAdamBuf           , "semi_offloaded_adam_buf",           Other    , Never) \
   X(SsimScalar                     , "ssim_scalar",                       Other    , Never) \
   X(SsimMaskWeight                 , "ssim.mask_weight",                  Image    , Never) \
   X(SsimBlurred                    , "ssim.blurred",                      Image    , Never) \
@@ -374,10 +370,6 @@ enum class SaveClass : uint8_t {
   X(ViewerRootAabb                 , "viewer.root_aabb",                  Viewer   , Never) \
   X(ViewerLss                      , "viewer.lss",                        Viewer   , Never) \
   X(ViewerTri                      , "viewer.tri",                        Viewer   , Never) \
-  X(ViewerLssBvhNodes              , "viewer.lss_bvh.nodes",              Viewer   , Never) \
-  X(ViewerLssBvhAabb               , "viewer.lss_bvh.aabb",               Viewer   , Never) \
-  X(ViewerTriBvhNodes              , "viewer.tri_bvh.nodes",              Viewer   , Never) \
-  X(ViewerTriBvhAabb               , "viewer.tri_bvh.aabb",               Viewer   , Never) \
   X(ViewerIntrins                  , "viewer.intrins",                    Viewer   , Never) \
   X(ViewerWidths                   , "viewer.widths",                     Viewer   , Never) \
   X(ViewerHeights                  , "viewer.heights",                    Viewer   , Never) \
@@ -387,11 +379,6 @@ enum class SaveClass : uint8_t {
   X(ViewerC2w                      , "viewer.c2w",                        Viewer   , Never) \
   X(ViewerOverlaySegs              , "viewer.overlay_segs",               Viewer   , Never) \
   X(ViewerOverlayColors            , "viewer.overlay_colors",             Viewer   , Never) \
-  /* ---- sync visualizer scratch ---- */ \
-  X(VisLss                         , "vis.lss",                           Viewer   , Never) \
-  X(VisTri                         , "vis.tri",                           Viewer   , Never) \
-  X(VisMinMax                      , "vis.min_max",                       Viewer   , Never) \
-  X(VisRootAabb                    , "vis.root_aabb",                     Viewer   , Never) \
   /* ---- bilagrid rgb ---- */ \
   X(EngBgRgbG1                     , "eng.bg.rgb.g1",                     Appearance, Resume) \
   X(EngBgRgbG2                     , "eng.bg.rgb.g2",                     Appearance, Resume) \

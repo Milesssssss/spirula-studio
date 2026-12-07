@@ -412,48 +412,6 @@ static void _engine_raster_proj_backward(
 }
 
 
-// Backward from caller-supplied output cotangents (the vjp seed), bypassing the
-// loss computation entirely. Mirrors the old per-kernel
-// renderer.backward(v_render_colors, v_render_Ts): copies host (or device)
-// v_render_* into pool buffers, then runs the shared raster + projection
-// backward. Per-splat gradients land in engine().grad.* (read back with
-// engine_copy_grads_to_host). forward_3dgs must have run first.
-void engine_backward_from_render_grad(
-    TorchTensorView v_render_rgb,    // [C, H, W, 3] float32
-    TorchTensorView v_render_depth,  // [C, H, W, 1] float32
-    TorchTensorView v_render_Ts      // [C, H, W, 1] float32
-) {
-    if (std::get<0>(engine().fwd.renders).data_ptr() == nullptr)
-        throw std::runtime_error("engine_backward_from_render_grad: forward_3dgs must be called first");
-
-    // Cotangent-injection / grad-readback path: keep grad fp32 so host readback
-    // (engine_copy_grads_to_host) sees dense buffers, not the packed codec.
-    engine().grad.quantize_grad = false;
-    _alloc_grad_buffers();
-
-    int64_t C = engine().camera.num;
-    int64_t H = engine().camera.height;
-    int64_t W = engine().camera.width;
-
-    // Stage the cotangents into pool buffers. backend::MemcpyKind::Auto auto-detects
-    // host vs device pointers (UVA), so the same entrypoint serves the
-    // correctness path (CPU seeds) and the profiling path (CUDA seeds).
-    TorchTensorView v_rgb_buf   = _pool_tv(PoolSlot::EngVRgb,   C, H, W, 3);
-    TorchTensorView v_depth_buf = _pool_tv(PoolSlot::EngVDepth, C, H, W, 1);
-    TorchTensorView v_Ts_buf    = _pool_tv(PoolSlot::EngVTs,    C, H, W, 1);
-    backend::memcpy_sync((void*)std::get<0>(v_rgb_buf),   (void*)std::get<0>(v_render_rgb),
-               (size_t)C * H * W * 3 * sizeof(float), backend::MemcpyKind::Auto);
-    backend::memcpy_sync((void*)std::get<0>(v_depth_buf), (void*)std::get<0>(v_render_depth),
-               (size_t)C * H * W * 1 * sizeof(float), backend::MemcpyKind::Auto);
-    backend::memcpy_sync((void*)std::get<0>(v_Ts_buf),    (void*)std::get<0>(v_render_Ts),
-               (size_t)C * H * W * 1 * sizeof(float), backend::MemcpyKind::Auto);
-
-    DeviceTensor3D<float> accum_weight_map;  // empty: no loss-map weighting
-    _engine_raster_proj_backward(v_rgb_buf, v_depth_buf, v_Ts_buf, accum_weight_map,
-                                 DensifyAccumMode::None);
-}
-
-
 // loss_scale_min_pixels > 0 overrides num_loss_scales so the smallest image
 // dimension halves down toward (not below) that count -- 2000 makes min dim
 // 1999 one scale, 2000 two, 8000 four. Per step, so mixed resolutions adapt.

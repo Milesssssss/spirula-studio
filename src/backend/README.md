@@ -37,8 +37,6 @@ Engine*.cpp  ──►  backend/api/*.h          (launch declarations, generated
   - `BackendRuntime.h` — the device runtime surface the engine layer uses
     (audited: memcpy sync/async all directions, memset, malloc/free, pinned
     host alloc, events, device/stream sync).
-  - `RenderTypes.h` — forwarder to the authoritative render-output types in
-    `Primitive.cuh`.
 - `common/SortScan.h` — sort/scan/select primitives shared by backend
   implementations (below the API; the engine never calls it).
 - `cuda/`, `vulkan/` — implementations (not yet created; see wiring below).

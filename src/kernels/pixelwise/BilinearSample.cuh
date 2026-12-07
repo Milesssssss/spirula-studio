@@ -1,7 +1,7 @@
 #pragma once
 
-// Device-side bilinear samplers shared by the distort/warp kernels
-// (ImageDistort.cu, ImageWarp.cu, GtDepthNormalWarp.cu). The `_valid` pair
+// Device-side bilinear samplers shared by the warp kernels
+// (ImageWarp.cu, GtDepthNormalWarp.cu). The `_valid` pair
 // skips GT sentinel taps; the byte variants fuse the normalizing conversion.
 //
 // (x, y) follow this codebase's pixel convention: the centre of pixel i is at

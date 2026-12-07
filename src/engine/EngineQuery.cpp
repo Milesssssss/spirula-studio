@@ -135,52 +135,6 @@ void engine_copy_distortion_to_host(
 }
 
 
-void engine_copy_splats_to_host(
-    TorchTensorView means,
-    TorchTensorView quats,
-    TorchTensorView scales,
-    TorchTensorView opacities,
-    TorchTensorView features_dc,
-    TorchTensorView features_sh
-) {
-    _dv_to_host(engine().world.means, means);
-    _dv_to_host(engine().world.quats, quats);
-    _dv_to_host(engine().world.scales, scales);
-    _dv_to_host(engine().world.opacities, opacities);
-    _dv_to_host(engine().world.features_dc, features_dc);
-    // features_sh: DeviceTensor2D<float3>
-    if (engine().world.features_sh.data_ptr() && std::get<0>(features_sh) != 0) {
-        backend::memcpy_sync((void*)std::get<0>(features_sh), engine().world.features_sh.data_ptr(),
-                   engine().world.features_sh.numel() * sizeof(float3), backend::MemcpyKind::DeviceToHost);
-    }
-}
-
-
-// Per-splat gradients accumulated by the most recent engine backward
-// (engine_compute_loss_backward or engine_backward_from_render_grad). Buffers
-// are sized max_num_splats and zeroed at the start of each backward. Mirrors
-// engine_copy_splats_to_host but reads engine().grad.* instead of world.*.
-void engine_copy_grads_to_host(
-    TorchTensorView means,
-    TorchTensorView quats,
-    TorchTensorView scales,
-    TorchTensorView opacities,
-    TorchTensorView features_dc,
-    TorchTensorView features_sh
-) {
-    _dv_to_host(engine().grad.means, means);
-    _dv_to_host(engine().grad.quats, quats);
-    _dv_to_host(engine().grad.scales, scales);
-    _dv_to_host(engine().grad.opacities, opacities);
-    _dv_to_host(engine().grad.features_dc, features_dc);
-    // features_sh: DeviceTensor2D<float3>
-    if (engine().grad.features_sh.data_ptr() && std::get<0>(features_sh) != 0) {
-        backend::memcpy_sync((void*)std::get<0>(features_sh), engine().grad.features_sh.data_ptr(),
-                   engine().grad.features_sh.numel() * sizeof(float3), backend::MemcpyKind::DeviceToHost);
-    }
-}
-
-
 // ---------------------------------------------------------------------------
 // Debug introspection helpers. These pull the current engine training-data
 // + rendered images back to host so a Python utility can save / display them
@@ -352,19 +306,6 @@ bool engine_render_sample(int x, int y, float& depth, float& alpha) {
 
 std::vector<std::tuple<std::string, size_t, size_t>> engine_get_pool_breakdown() {
     return DevicePool::global().getBreakdown();
-}
-
-// Same buffers as engine_get_pool_breakdown(), each with its VRAM category's
-// tag from the pool-slot table (to_string in core/PoolSlots.h).
-std::vector<std::tuple<std::string, std::string, size_t, size_t>>
-engine_get_pool_breakdown_categorized() {
-    auto raw = DevicePool::global().getBreakdownCategorized();
-    std::vector<std::tuple<std::string, std::string, size_t, size_t>> out;
-    out.reserve(raw.size());
-    for (auto& r : raw)
-        out.emplace_back(std::get<0>(r), to_string((VramCategory)std::get<1>(r)),
-                         std::get<2>(r), std::get<3>(r));
-    return out;
 }
 
 void engine_get_isect_peaks(int64_t& pairs, int64_t& isects, int64_t& last_isects) {
