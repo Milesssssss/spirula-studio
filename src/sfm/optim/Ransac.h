@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <random>
 #include <type_traits>
@@ -19,6 +20,8 @@ struct RansacOptions {
     double min_inlier_ratio = 0.0;   // give up early if clearly below this
     unsigned seed = 0;
     int lo_iters = 10;               // local-optimization refit rounds
+    int min_inliers_hint = 0;        // floor below which a model cannot win
+    double sprt_min_eps = 0.0;       // > 0 enables Wald SPRT on block-scoring residuals
     void (*check_interrupt)() = nullptr;
 };
 
@@ -42,6 +45,13 @@ struct HasPrepare : std::false_type {};
 template <class Res, class Model>
 struct HasPrepare<Res, Model, std::void_t<decltype(std::declval<const Res&>().prepare(
     std::declval<const Model&>()))>> : std::true_type {};
+
+template <class Res, class Model, class = void>
+struct HasBlockScore : std::false_type {};
+template <class Res, class Model>
+struct HasBlockScore<Res, Model, std::void_t<decltype(std::declval<const Res&>().scoreBlock(
+    std::declval<const Model&>(), 0, 0, 0.0, (char*)nullptr, std::declval<double&>()))>>
+    : std::true_type {};
 
 // A tied inlier count can win on MSAC; only strictly worse counts may bail.
 // The mask is valid only when scoring completes.
@@ -93,16 +103,89 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
     std::uniform_int_distribution<int> uni(0, n - 1);
 
     std::vector<char> inl;
-    auto consider = [&](const Model& m) {
-        int cnt = 0;
-        double sc = scoreModel(m, n, thr2, res, inl, cnt, best.num_inliers);
-        if (cnt < 0) return;  // bailed: cannot reach the incumbent's inlier count
-        if (cnt > best.num_inliers || (cnt == best.num_inliers && sc < best.score)) {
-            best.model = m;
-            best.inlier_mask.swap(inl);
-            best.num_inliers = cnt;
-            best.score = sc;
-            best.success = cnt >= min_samples;
+    const bool use_sprt = HasBlockScore<Res, Model>::value && opt.sprt_min_eps > 0.0 && n > 128;
+    double sprt_delta = 0.015;
+    uint64_t rej_evals = 0, rej_inliers = 0, next_delta_update = 512;
+    bool sprt_cached = false;
+    double c_log_in = 0.0, c_log_out = 0.0;
+    int c_need = -1;
+    auto refreshSprt = [&](int need) {
+        c_need = need;
+        double eps = std::max(opt.sprt_min_eps, (double)need / n * 0.98);
+        eps = std::min(eps, 0.99);
+        const double delta = std::max(0.002, std::min(sprt_delta, 0.5 * eps));
+        sprt_cached = eps > delta * 1.5;
+        if (sprt_cached) {
+            c_log_in = std::log(delta / eps);
+            c_log_out = std::log((1.0 - delta) / (1.0 - eps));
+        }
+    };
+
+    auto consider = [&](const Model& m, bool allow_sprt) {
+        if constexpr (HasBlockScore<Res, Model>::value) {
+            if (!res.prepareBlock(m, thr2)) return;
+            if ((int)inl.size() != n) inl.resize(n);
+            const int need = std::max(best.num_inliers, opt.min_inliers_hint);
+            bool sprt = false;
+            if (use_sprt && allow_sprt) {
+                if (need != c_need) refreshSprt(need);
+                sprt = sprt_cached;
+            }
+            constexpr int kBlock = 16;
+            constexpr double kLogA = 5.3;  // A ~= 200 -> false reject <= 0.5% at eps
+            int cnt = 0;
+            double sc = 0.0, log_lam = 0.0;
+            for (int b = 0; b < n; b += kBlock) {
+                const int e = std::min(b + kBlock, n);
+                const int bc = res.scoreBlock(m, b, e, thr2, inl.data(), sc);
+                cnt += bc;
+                if (cnt + (n - e) < need) {
+                    if (allow_sprt) {
+                        rej_evals += (uint64_t)e;
+                        rej_inliers += (uint64_t)cnt;
+                        if (rej_evals >= next_delta_update) {
+                            sprt_delta = std::min(0.25, (double)rej_inliers / (double)rej_evals);
+                            next_delta_update = rej_evals + 2048;
+                            c_need = -1;
+                        }
+                    }
+                    return;
+                }
+                if (sprt) {
+                    log_lam += bc * c_log_in + ((e - b) - bc) * c_log_out;
+                    if (log_lam > kLogA) {
+                        rej_evals += (uint64_t)e;
+                        rej_inliers += (uint64_t)cnt;
+                        if (rej_evals >= next_delta_update) {
+                            sprt_delta = std::min(0.25, (double)rej_inliers / (double)rej_evals);
+                            next_delta_update = rej_evals + 2048;
+                            c_need = -1;
+                        }
+                        return;
+                    }
+                }
+            }
+            if (cnt >= opt.min_inliers_hint &&
+                (cnt > best.num_inliers || (cnt == best.num_inliers && sc < best.score))) {
+                best.model = m;
+                best.inlier_mask.swap(inl);
+                best.num_inliers = cnt;
+                best.score = sc;
+                best.success = cnt >= min_samples;
+            }
+        } else {
+            (void)allow_sprt;
+            int cnt = 0;
+            const int need = std::max(best.num_inliers, opt.min_inliers_hint);
+            double sc = scoreModel(m, n, thr2, res, inl, cnt, need);
+            if (cnt < 0 || cnt < opt.min_inliers_hint) return;
+            if (cnt > best.num_inliers || (cnt == best.num_inliers && sc < best.score)) {
+                best.model = m;
+                best.inlier_mask.swap(inl);
+                best.num_inliers = cnt;
+                best.score = sc;
+                best.success = cnt >= min_samples;
+            }
         }
     };
 
@@ -112,10 +195,15 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
             if (opt.check_interrupt) opt.check_interrupt();
             lo_idx.clear();
             for (int i = 0; i < n; i++)
-                if (best.inlier_mask[i]) lo_idx.push_back(i);
+                if (best.inlier_mask[i]) {
+                    if constexpr (HasBlockScore<Res, Model>::value)
+                        lo_idx.push_back(res.origIndex(i));
+                    else
+                        lo_idx.push_back(i);
+                }
             if ((int)lo_idx.size() < min_samples) break;
             const int before = best.num_inliers;
-            for (const Model& m : refitModels(refit, lo_idx, best.model)) consider(m);
+            for (const Model& m : refitModels(refit, lo_idx, best.model)) consider(m, false);
             if (best.num_inliers <= before) break;  // converged
         }
     };
@@ -132,7 +220,7 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
             if (std::find(sample.begin(), sample.end(), idx) == sample.end()) sample.push_back(idx);
         }
         const int before = best.num_inliers;
-        for (const Model& m : fit(sample)) consider(m);
+        for (const Model& m : fit(sample)) consider(m, true);
         // Improving the incumbent here lowers the confidence-bound trial count.
         if (opt.lo_iters > 0 && best.num_inliers > before && best.success) localOptimize(1);
 
@@ -151,6 +239,13 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
     }
 
     if (best.success) localOptimize(opt.lo_iters);
+    if constexpr (HasBlockScore<Res, Model>::value) {
+        if (!best.inlier_mask.empty()) {
+            std::vector<char> orig;
+            res.unpermuteMask(best.inlier_mask, orig);
+            best.inlier_mask.swap(orig);
+        }
+    }
     best.trials = trial;
     if (opt.min_inlier_ratio > 0 && (double)best.num_inliers / n < opt.min_inlier_ratio)
         best.success = false;

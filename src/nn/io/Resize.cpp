@@ -54,45 +54,100 @@ float pil_cubic(float t) {
     return 0.0f;
 }
 
-// One separable pass over interleaved RGB. `other` walks the axis that is not
-// being resampled; `step` walks the one that is.
-void resample_axis(const float* src, float* dst, int64_t n_other, int64_t n_in,
-                   int64_t n_out, int64_t src_other, int64_t dst_other, int64_t src_step,
-                   int64_t dst_step, BicubicWeights weights) {
+struct CubicTaps {
+    std::vector<int>   lo, hi, off;
+    std::vector<float> w, inv_sum;
+};
+
+CubicTaps cubic_taps(int64_t n_in, int64_t n_out, BicubicWeights weights) {
     const bool fp32 = weights == BicubicWeights::Float32;
     const double scale = fp32 ? (double)((float)n_in / (float)n_out) : (double)n_in / (double)n_out;
     const double filter_scale = std::max(scale, 1.0);
     const double support = 2.0 * filter_scale;
     const double inv = fp32 ? (double)(float)(1.0 / filter_scale) : 1.0 / filter_scale;
-    parallel_for(n_out, [&](int64_t o0, int64_t o1) {
-        std::vector<float> wbuf;
-        for (int64_t o = o0; o < o1; ++o) {
-            const double position = ((double)o + 0.5) * scale;
-            const double centre = fp32 ? (double)(float)position : position;
-            const int64_t lo = std::max<int64_t>((int64_t)(centre - support + 0.5), 0);
-            const int64_t hi = std::min<int64_t>((int64_t)(centre + support + 0.5), n_in);
-            wbuf.assign((size_t)std::max<int64_t>(hi - lo, 1), 0.0f);
-            float wsum = 0;
-            for (int64_t i = lo; i < hi; ++i) {
-                const double distance = fp32 ? (double)((float)i - (float)centre) + 0.5 : ((double)i + 0.5) - centre;
-                const float w = pil_cubic((float)(distance * inv));
-                wbuf[(size_t)(i - lo)] = w;
-                wsum += w;
-            }
-            if (wsum == 0.0f) wsum = 1.0f;
-            if (fp32) for (float& weight : wbuf) weight /= wsum;
-            for (int64_t k = 0; k < n_other; ++k) {
-                const float* sp = src + k * src_other;
-                float* d = dst + k * dst_other + o * dst_step;
-                for (int c = 0; c < 3; ++c) {
-                    float acc = 0;
-                    for (int64_t i = lo; i < hi; ++i)
-                        acc += wbuf[(size_t)(i - lo)] * sp[i * src_step + c];
-                    d[c] = fp32 ? acc : acc / wsum;
+    CubicTaps t;
+    t.lo.resize((size_t)n_out);
+    t.hi.resize((size_t)n_out);
+    t.off.resize((size_t)n_out);
+    t.inv_sum.resize((size_t)n_out, 1.0f);
+    for (int64_t o = 0; o < n_out; ++o) {
+        const double position = ((double)o + 0.5) * scale;
+        const double centre = fp32 ? (double)(float)position : position;
+        const int64_t lo = std::max<int64_t>((int64_t)(centre - support + 0.5), 0);
+        const int64_t hi = std::min<int64_t>((int64_t)(centre + support + 0.5), n_in);
+        const int64_t count = std::max<int64_t>(hi - lo, 1);
+        t.lo[(size_t)o] = (int)lo;
+        t.hi[(size_t)o] = (int)hi;
+        t.off[(size_t)o] = (int)t.w.size();
+        t.w.resize(t.w.size() + (size_t)count, 0.0f);
+        float wsum = 0.0f;
+        for (int64_t i = lo; i < hi; ++i) {
+            const double distance = fp32 ? (double)((float)i - (float)centre) + 0.5 : ((double)i + 0.5) - centre;
+            const float w = pil_cubic((float)(distance * inv));
+            t.w[(size_t)(t.off[(size_t)o] + (i - lo))] = w;
+            wsum += w;
+        }
+        if (wsum == 0.0f) wsum = 1.0f;
+        if (fp32) {
+            for (int64_t i = lo; i < hi; ++i) t.w[(size_t)(t.off[(size_t)o] + (i - lo))] /= wsum;
+        } else {
+            t.inv_sum[(size_t)o] = wsum;
+        }
+    }
+    return t;
+}
+
+// Row-major horizontal pass: parallel over rows with contiguous reads and writes.
+void resample_horizontal(const float* src, float* dst, int height, int in_w, int out_w,
+                         BicubicWeights weights) {
+    const bool fp32 = weights == BicubicWeights::Float32;
+    const CubicTaps t = cubic_taps(in_w, out_w, weights);
+    parallel_for(height, [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            const float* srow = src + y * in_w * 3;
+            float* drow = dst + y * out_w * 3;
+            for (int x = 0; x < out_w; ++x) {
+                const int lo = t.lo[(size_t)x], hi = t.hi[(size_t)x];
+                const float* wp = &t.w[(size_t)t.off[(size_t)x]];
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                for (int i = lo; i < hi; ++i) {
+                    const float w = wp[i - lo];
+                    const float* sp = srow + (size_t)i * 3;
+                    r += w * sp[0];
+                    g += w * sp[1];
+                    b += w * sp[2];
+                }
+                float* dp = drow + (size_t)x * 3;
+                if (fp32) {
+                    dp[0] = r; dp[1] = g; dp[2] = b;
+                } else {
+                    const float wsum = t.inv_sum[(size_t)x];
+                    dp[0] = r / wsum; dp[1] = g / wsum; dp[2] = b / wsum;
                 }
             }
         }
-    });
+    }, 8);
+}
+
+// Row-major vertical pass: parallel over output rows with contiguous column access.
+void resample_vertical(const float* src, float* dst, int width, int in_h, int out_h,
+                       BicubicWeights weights) {
+    const bool fp32 = weights == BicubicWeights::Float32;
+    const CubicTaps t = cubic_taps(in_h, out_h, weights);
+    const int64_t row_elems = (int64_t)width * 3;
+    parallel_for(out_h, [&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; ++y) {
+            const int lo = t.lo[(size_t)y], hi = t.hi[(size_t)y];
+            const float* wp = &t.w[(size_t)t.off[(size_t)y]];
+            float* drow = dst + y * row_elems;
+            const float wsum = t.inv_sum[(size_t)y];
+            for (int64_t j = 0; j < row_elems; ++j) {
+                float acc = 0.0f;
+                for (int i = lo; i < hi; ++i) acc += wp[i - lo] * src[(int64_t)i * row_elems + j];
+                drow[j] = fp32 ? acc : acc / wsum;
+            }
+        }
+    }, 8);
 }
 
 }  // namespace
@@ -144,20 +199,19 @@ std::vector<float> resize_rgb_bicubic(const float* rgb, int width, int height,
                                        int output_width, int output_height, BicubicWeights weights) {
     NN_CHECK(rgb && width > 0 && height > 0 && output_width > 0 && output_height > 0,
              "bicubic resize expects nonempty input and positive dimensions");
-    std::vector<float> a(rgb, rgb + (size_t)height * width * 3);
+    if (output_width == width && output_height == height)
+        return std::vector<float>(rgb, rgb + (size_t)height * width * 3);
+    std::vector<float> mid;
+    const float* cur = rgb;
     if (output_width != width) {
-        std::vector<float> b((size_t)height * output_width * 3);
-        resample_axis(a.data(), b.data(), height, width, output_width,
-                      (int64_t)width * 3, (int64_t)output_width * 3, 3, 3, weights);
-        a.swap(b);
+        mid.resize((size_t)height * output_width * 3);
+        resample_horizontal(rgb, mid.data(), height, width, output_width, weights);
+        cur = mid.data();
     }
-    if (output_height != height) {
-        std::vector<float> b((size_t)output_height * output_width * 3);
-        resample_axis(a.data(), b.data(), output_width, height, output_height,
-                      3, 3, (int64_t)output_width * 3, (int64_t)output_width * 3, weights);
-        a.swap(b);
-    }
-    return a;
+    if (output_height == height) return mid;
+    std::vector<float> out((size_t)output_height * output_width * 3);
+    resample_vertical(cur, out.data(), output_width, height, output_height, weights);
+    return out;
 }
 
 }  // namespace nn

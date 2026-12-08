@@ -2,6 +2,7 @@
 
 #include "core/Env.h"
 #include "nn/Device.h"
+#include "nn/Ops.h"
 #include "nn/io/Image.h"
 #include "nn/core/Log.h"
 #include "nn/vk/Stream.h"
@@ -67,7 +68,10 @@ int main(int argc, char** argv) {
         }
         auto options = MatchOptions::preset(argc > 2 ? argv[2] : "precise");
         auto last = Clock::now();
+        const char* sync_text = spirula::env("ROMA_PROFILE_SYNC");
+        const bool sync_stages = sync_text && std::string(sync_text) != "0";
         options.progress = [&](const char* stage) {
+            if (sync_stages) nn::vk::Stream::get().sync();
             const auto now = Clock::now();
             std::printf("%s: %.3f seconds since previous stage\n", stage, std::chrono::duration<double>(now - last).count());
             std::fflush(stdout);
@@ -101,6 +105,11 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double>(Clock::now() - match_start).count(),
                     (unsigned long long)Session::plannedScratchBytes(options),
                     (unsigned long long)session.peakScratchBytes(), (unsigned long long)session.deviceBytes());
+        const auto mc = nn::metal_counts();
+        std::printf("Metal counts: attn=%llu gemm=%llu conv=%llu sections=%llu compiles=%llu evictions=%llu rotations=%llu\n",
+                    (unsigned long long)mc.attention, (unsigned long long)mc.gemm, (unsigned long long)mc.conv,
+                    (unsigned long long)mc.sections, (unsigned long long)mc.compiles,
+                    (unsigned long long)mc.evictions, (unsigned long long)mc.rotations);
         std::printf("Peak allocated Vulkan buffers (including host-visible staging): %llu bytes\n",
                     (unsigned long long)nn::vk::Allocator::get().peakBytes());
         if (argc > 3) {

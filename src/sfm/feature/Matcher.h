@@ -26,6 +26,9 @@
 #include "sfm/core/Matches.h"
 #include "sfm/vk/EmbeddedSpirv.h"
 #include "sfm/vk/VkContext.h"
+#if defined(SS_HAVE_SFM_METAL) && SS_HAVE_SFM_METAL
+#include "sfm/feature/MetalMatcher.h"
+#endif
 
 namespace sfm {
 
@@ -80,6 +83,14 @@ struct IFeatureMatcher {
 class BruteForceMatcher : public IFeatureMatcher {
 public:
     explicit BruteForceMatcher(const MatchOptions& opt = {}) : opt_(opt) {
+#if defined(SS_HAVE_SFM_METAL) && SS_HAVE_SFM_METAL
+        const bool apple_sel = opt.device <= 0 &&
+            (opt.device_selector.empty() || opt.device_selector.rfind("uuid:0000106b", 0) == 0);
+        if (apple_sel && !spirula::env_on("SFM_NO_METAL") && MetalMatcherBackend::available()) {
+            metal_ = std::make_unique<MetalMatcherBackend>(opt);
+            return;
+        }
+#endif
         // DP4A where the device has the instruction, the unpacked equivalent
         // where it lacks it (Intel Gen11/Gen12) or only emulates it (Apple).
         // Same integer result either way -- see bruteforce.slang.
@@ -123,6 +134,9 @@ public:
     void matchBatch(const std::vector<const FeatureSet*>& feats,
                     const std::vector<std::pair<uint32_t, uint32_t>>& pairs, size_t begin,
                     size_t end, std::vector<std::vector<FeatureMatch>>& out) {
+#if defined(SS_HAVE_SFM_METAL) && SS_HAVE_SFM_METAL
+        if (metal_) { metal_->matchBatch(feats, pairs, begin, end, out); return; }
+#endif
         out.assign(end - begin, {});
         if (!prepare(feats, pairs, begin, end)) return;
         for (size_t b = begin; b < end;) {
@@ -139,6 +153,9 @@ public:
     void countBatch(const std::vector<const FeatureSet*>& feats,
                     const std::vector<std::pair<uint32_t, uint32_t>>& pairs, size_t begin,
                     size_t end, std::vector<uint32_t>& out) {
+#if defined(SS_HAVE_SFM_METAL) && SS_HAVE_SFM_METAL
+        if (metal_) { metal_->countBatch(feats, pairs, begin, end, out); return; }
+#endif
         out.assign(end - begin, 0u);
         if (!prepare(feats, pairs, begin, end)) return;
         for (size_t b = begin; b < end;) {
@@ -194,7 +211,7 @@ private:
             for (uint32_t img : {ia, ib})
                 if (stamp_[img] != epoch_) {
                     stamp_[img] = epoch_;
-                    if (!resident_.count(img)) addDesc += feats[img]->count();
+                    if (!isResident(img, *feats[img])) addDesc += feats[img]->count();
                 }
             if (e > b && (res + addRes > resCap || desc + addDesc > descCap_ ||
                           work + addWork > workCap))
@@ -268,9 +285,9 @@ private:
             // below. u6 is read by reduce_cols, so it stays the 64-wide one.
             uint32_t numWG = (s.na + 63) / 64;
             Push p;
-            p.u0 = resident_[s.a];
+            p.u0 = resident_[s.a].offset;
             p.u1 = s.na;
-            p.u2 = resident_[s.b];
+            p.u2 = resident_[s.b].offset;
             p.u3 = s.nb;
             p.u4 = s.oa;
             p.u5 = s.ob;
@@ -355,12 +372,8 @@ private:
     // built at both widths (cmake/SsSfm.cmake).
     int descBytes() const { return desc_words_ * 4; }
     // Workgroup width of the row-only kernel; MUST equal TQR in
-    // sfm/shaders/match/bruteforce.slang. Each workgroup streams the whole
-    // train set through groupshared once, so a pair's train traffic is
-    // ceil(nQuery / this) * nTrain -- dispatching the 64-wide count here would
-    // launch four times the workgroups, each redoing that streaming for
-    // queries that are not even in range.
-    static constexpr uint32_t kRowThreads = 256;
+    // sfm/shaders/match/bruteforce.slang.
+    static constexpr uint32_t kRowThreads = 64;
     // colPartial VRAM for the cross-check pairs in flight, 16 at 8192 features.
     // Exhaustive SIFT matching of COLMAP's South Building on a Radeon AI PRO R9700:
     // 1.2 ms a pair, against 5.4 with one pair in flight.
@@ -496,7 +509,7 @@ private:
         std::vector<uint32_t> need;
         for (size_t k = begin; k < end; k++)
             for (uint32_t img : {pairs[k].first, pairs[k].second})
-                if (!resident_.count(img)) need.push_back(img);
+                if (!isResident(img, *feats[img])) need.push_back(img);
         std::sort(need.begin(), need.end());
         need.erase(std::unique(need.begin(), need.end()), need.end());
         if (need.empty()) return;
@@ -529,7 +542,7 @@ private:
         size_t off = 0;
         for (uint32_t img : need) {
             const FeatureSet& f = *feats[img];
-            resident_[img] = used_;
+            resident_[img] = {used_, f.descData(), f.count()};
             used_ += f.count();
             if (!f.count()) continue;
             const size_t bytes = (size_t)f.count() * dsz;
@@ -556,6 +569,9 @@ private:
     }
 
     MatchOptions opt_;
+#if defined(SS_HAVE_SFM_METAL) && SS_HAVE_SFM_METAL
+    std::unique_ptr<MetalMatcherBackend> metal_;
+#endif
     spirula::SubmitBudget budget_;
     bool dot4_ = true;  // device has VK_KHR_shader_integer_dot_product
     VkContext ctx_;
@@ -566,7 +582,17 @@ private:
     uint32_t epoch_ = 0;
     std::vector<uint32_t> res_;               // download scratch, reused across chunks
     std::vector<uint8_t> blob_;               // upload scratch, reused across chunks
-    std::map<uint32_t, uint32_t> resident_;   // image index -> first descriptor index
+    struct ResidentEntry {
+        uint32_t offset = 0;
+        const void* ptr = nullptr;
+        uint32_t count = 0;
+    };
+    bool isResident(uint32_t img, const FeatureSet& f) const {
+        auto it = resident_.find(img);
+        return it != resident_.end() && it->second.ptr == f.descData() &&
+               it->second.count == f.count();
+    }
+    std::map<uint32_t, ResidentEntry> resident_;  // image index -> device range & identity
     std::pair<uint32_t, uint32_t> normDirty_{0, 0};  // descriptor range awaiting ||d||^2
     int desc_words_ = 0;                      // 32 or 64, from the first FeatureSet
     uint32_t used_ = 0, descCap_ = 0, resultCap_ = 0;

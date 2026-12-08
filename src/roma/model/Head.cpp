@@ -6,31 +6,39 @@ namespace spirula::roma {
 namespace {
 
 void residual_unit(Arena& arena, const Weights& weights, const std::string& name,
-                   const Tensor& out, const Tensor& in) {
+                   const Tensor& out, const Tensor& in, const Tensor& add_to = {}) {
+    const Tensor b1 = weights.has(name + ".conv1.bias") ? weights.get(name + ".conv1.bias") : Tensor{};
+    const Tensor b2 = weights.has(name + ".conv2.bias") ? weights.get(name + ".conv2.bias") : Tensor{};
+    if (nn::metal_residual_conv2d(out, in, weights.get(name + ".conv1.weight"), b1,
+                                  weights.get(name + ".conv2.weight"), b2, add_to))
+        return;
     ArenaScope scope(arena);
     Tensor activated = map(arena, in.shape[0], in.shape[1], in.shape[2]);
-    Tensor tmp = map(arena, in.shape[0], in.shape[1], in.shape[2]);
     // DPT's in-place activation also rectifies the skip.
     nn::unary(out, in, Act::Relu);
-    conv_layer(arena, weights, name + ".conv1", tmp, out);
-    nn::unary(activated, tmp, Act::Relu);
-    conv_layer(arena, weights, name + ".conv2", tmp, activated);
-    nn::add(out, tmp, out);
+    conv_layer(arena, weights, name + ".conv1", activated, out, 1, Act::Relu);
+    const Tensor w2 = weights.get(name + ".conv2.weight");
+    nn::ConvOpts o;
+    o.pad_y = (int)w2.shape[2] / 2; o.pad_x = (int)w2.shape[3] / 2;
+    o.bias = b2;
+    o.residual = out;
+    nn::conv2d(arena, out, activated, w2, (int)w2.shape[2], (int)w2.shape[3], o);
+    if (add_to.valid()) nn::add(out, out, add_to);
 }
 
 void fusion(Arena& arena, const Weights& weights, const std::string& name,
             const Tensor& output, const Tensor& input, const Tensor& skip = {}) {
     ArenaScope scope(arena);
-    Tensor x = map(arena, input.shape[0], input.shape[1], 256);
-    nn::copy(x, input);
+    Tensor x = input;
     if (skip.valid()) {
-        Tensor residual = map(arena, skip.shape[0], skip.shape[1], 256);
-        residual_unit(arena, weights, name + ".resConfUnit1", residual, skip);
-        nn::add(x, x, residual);
+        Tensor sum = map(arena, input.shape[0], input.shape[1], 256);
+        residual_unit(arena, weights, name + ".resConfUnit1", sum, skip, input);
+        x = sum;
     }
-    residual_unit(arena, weights, name + ".resConfUnit2", x, x);
+    Tensor refined = map(arena, input.shape[0], input.shape[1], 256);
+    residual_unit(arena, weights, name + ".resConfUnit2", refined, x);
     Tensor resized = map(arena, output.shape[0], output.shape[1], 256);
-    nn::resize_bilinear(resized, x, true);
+    nn::resize_bilinear(resized, refined, true);
     conv_layer(arena, weights, name + ".out_conv", output, resized);
 }
 
@@ -46,12 +54,15 @@ void coarse_head(Arena& arena, const Weights& weights,
     const int channels[] = {256, 512, 1024, 1024};
     std::array<Tensor, 4> levels;
     for (int i = 0; i < 4; ++i) levels[i] = map(arena, height[i], width[i], 256);
+    std::array<Tensor, 2> normed;
+    for (int t = 0; t < 2; ++t) {
+        normed[t] = map(arena, gh, gw, 1024);
+        nn::layer_norm(normed[t], features[t], weights.get(head + "norm.weight"), weights.get(head + "norm.bias"), 1e-5f);
+    }
     for (int i = 0; i < 4; ++i) {
         ArenaScope level_scope(arena);
-        Tensor norm = map(arena, gh, gw, 1024);
-        nn::layer_norm(norm, features[i / 2], weights.get(head + "norm.weight"), weights.get(head + "norm.bias"), 1e-5f);
         Tensor projected = map(arena, gh, gw, channels[i]);
-        conv_layer(arena, weights, head + "projects." + std::to_string(i), projected, norm);
+        conv_layer(arena, weights, head + "projects." + std::to_string(i), projected, normed[i / 2]);
         Tensor resized = map(arena, height[i], width[i], channels[i]);
         const std::string layer = head + "resize_layers." + std::to_string(i);
         if (i < 2) nn::conv_transpose_patch(arena, resized, projected, weights.get(layer + ".weight"),

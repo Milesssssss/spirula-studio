@@ -25,11 +25,13 @@ struct UpdateParams {
 
 void refinement_block(Arena& arena, const Weights& weights, const std::string& name,
                        const Tensor& state, const Tensor& tmp) {
+    const bool folded = !weights.has(name + ".norm.scale");
     nn::ConvOpts o;
     o.pad_x = o.pad_y = 2;
     o.bias = weights.get(name + ".conv_depthwise.bias");
+    if (folded) o.act = Act::Relu;
     nn::conv2d_depthwise(tmp, state, weights.get(name + ".conv_depthwise.weight"), 5, 5, o);
-    batch_norm(weights, name + ".norm", tmp, tmp, Act::Relu);
+    if (!folded) batch_norm(weights, name + ".norm", tmp, tmp, Act::Relu);
     conv_layer(arena, weights, name + ".conv_pointwise", state, tmp);
 }
 
@@ -62,12 +64,23 @@ void fine_features(Arena& arena, const Weights& weights, const Tensor& rgb,
             nn::maxpool2x2(x, output[level - 1]);
         }
         Tensor tmp = map(arena, out.shape[0], out.shape[1], out.shape[2]);
+        const std::string p = "refiner_features.layers.";
+        int step = 0;
         for (int index : indices[level]) {
             if (index < 0) continue;
-            const std::string p = "refiner_features.layers.";
-            conv_layer(arena, weights, p + std::to_string(index), tmp, x);
-            batch_norm(weights, p + std::to_string(index + 1), out, tmp, Act::Relu);
-            x = out;
+            const std::string bn = p + std::to_string(index + 1);
+            if (!weights.has(bn + ".scale")) {
+                // Each level has an even number of convs (2, 2, 4), so ping-ponging
+                // tmp <-> out avoids aliasing and lands the final result in out.
+                const Tensor& dst = (step & 1) ? out : tmp;
+                conv_layer(arena, weights, p + std::to_string(index), dst, x, 1, Act::Relu);
+                x = dst;
+            } else {
+                conv_layer(arena, weights, p + std::to_string(index), tmp, x);
+                batch_norm(weights, bn, out, tmp, Act::Relu);
+                x = out;
+            }
+            ++step;
         }
     }
 }
@@ -119,16 +132,29 @@ void refine(Arena& arena, const Weights& weights, int patch,
             concatenate(state, correlation, 2 * proj + disp);
         }
     }
-    {
-        ArenaScope blocks_scope(arena);
-        Tensor tmp = map(arena, h, w, hidden);
+    Tensor tmp = map(arena, h, w, hidden);
+    bool chained = false;
+    if (nn::metal_enabled() && !weights.has(name + ".block1.norm.scale")) {
+        nn::DepthwisePointwiseBlock chain[9];
+        for (int i = 0; i < 9; ++i) {
+            const std::string bname = i == 0 ? name + ".block1" : name + ".hidden_blocks." + std::to_string(i - 1);
+            chain[i].dw_weight = weights.get(bname + ".conv_depthwise.weight");
+            chain[i].dw_bias = weights.get(bname + ".conv_depthwise.bias");
+            chain[i].pw_weight = weights.get(bname + ".conv_pointwise.weight");
+            if (weights.has(bname + ".conv_pointwise.bias"))
+                chain[i].pw_bias = weights.get(bname + ".conv_pointwise.bias");
+        }
+        chained = nn::metal_dw_pw_chain(tmp, state, chain, 9);
+    }
+    if (!chained) {
         refinement_block(arena, weights, name + ".block1", state, tmp);
         for (int block = 0; block < 8; ++block)
             refinement_block(arena, weights, name + ".hidden_blocks." + std::to_string(block), state, tmp);
     }
+    const Tensor& final_state = chained ? tmp : state;
     Tensor delta_warp = map(arena, h, w, 2), delta_conf = map(arena, h, w, 4);
-    conv_layer(arena, weights, name + ".warp_head", delta_warp, state);
-    conv_layer(arena, weights, name + ".confidence_head", delta_conf, state);
+    conv_layer(arena, weights, name + ".warp_head", delta_warp, final_state);
+    conv_layer(arena, weights, name + ".confidence_head", delta_conf, final_state);
     UpdateParams p{output_warp.ptr, output_confidence.ptr, warp.ptr, confidence.ptr, delta_warp.ptr,
                    delta_conf.ptr, (uint32_t)h, (uint32_t)w, (uint32_t)confidence.shape[2], 0};
     const auto entry = nn::span_entry("roma.update", {output_warp, output_confidence, warp, confidence, delta_warp, delta_conf});

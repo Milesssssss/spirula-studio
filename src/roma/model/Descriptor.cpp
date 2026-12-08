@@ -40,9 +40,26 @@ Tensor position_frequencies(nn::vk::Arena& arena, int height, int width, const s
 
 void transformer_block(nn::vk::Arena& arena, const Weights& w, const std::string& p,
                        const Tensor& x, int heads, float epsilon, const Tensor& freqs,
-                       int prefix_tokens, int batch, bool layer_scale) {
-    nn::vk::ArenaScope scope(arena);
+                       int prefix_tokens, int batch, bool layer_scale, const Tensor& output) {
     const int64_t n = x.rows(), d = x.cols(), per = n / batch;
+    if (nn::metal_enabled()) {
+        nn::TransformerBlockParams tp;
+        tp.norm1_w = w.get(p + ".norm1.weight"); tp.norm1_b = w.get(p + ".norm1.bias");
+        tp.qkv_w = w.get(p + ".attn.qkv.weight"); tp.qkv_b = w.get(p + ".attn.qkv.bias");
+        tp.proj_w = w.get(p + ".attn.proj.weight"); tp.proj_b = w.get(p + ".attn.proj.bias");
+        tp.norm2_w = w.get(p + ".norm2.weight"); tp.norm2_b = w.get(p + ".norm2.bias");
+        tp.fc1_w = w.get(p + ".mlp.fc1.weight"); tp.fc1_b = w.get(p + ".mlp.fc1.bias");
+        tp.fc2_w = w.get(p + ".mlp.fc2.weight"); tp.fc2_b = w.get(p + ".mlp.fc2.bias");
+        if (layer_scale) {
+            tp.ls1_gamma = w.get(p + ".ls1.gamma");
+            tp.ls2_gamma = w.get(p + ".ls2.gamma");
+        }
+        tp.freqs = freqs;
+        tp.n_heads = heads; tp.head_dim = (int)(d / heads);
+        tp.batch = batch; tp.prefix_tokens = prefix_tokens; tp.eps = epsilon;
+        if (nn::metal_transformer_block(output.valid() ? output : x, x, tp)) return;
+    }
+    nn::vk::ArenaScope scope(arena);
     Tensor t = take(arena, n, d);
     nn::layer_norm(t, x, w.get(p + ".norm1.weight"), w.get(p + ".norm1.bias"), epsilon);
     {
@@ -61,24 +78,42 @@ void transformer_block(nn::vk::Arena& arena, const Weights& w, const std::string
         o.n_heads = heads; o.head_dim = (int)(d / heads); o.batch = batch;
         o.q_stride = o.k_stride = o.v_stride = 3 * d; o.arena = &arena;
         nn::attention(attention, qkv, qkv.offsetElems(d), qkv.offsetElems(2 * d), per, per, o);
-        nn::linear(t, attention, w.get(p + ".attn.proj.weight"), linear_options(w, p + ".attn.proj"));
+        if (layer_scale) {
+            nn::linear(t, attention, w.get(p + ".attn.proj.weight"), linear_options(w, p + ".attn.proj"));
+        } else {
+            auto po = linear_options(w, p + ".attn.proj");
+            po.residual = x;
+            nn::linear(x, attention, w.get(p + ".attn.proj.weight"), po);
+        }
     }
-    if (layer_scale) nn::mul(t, t, w.get(p + ".ls1.gamma"));
-    nn::add(x, x, t);
+    if (layer_scale) {
+        nn::mul(t, t, w.get(p + ".ls1.gamma"));
+        nn::add(x, x, t);
+    }
     nn::layer_norm(t, x, w.get(p + ".norm2.weight"), w.get(p + ".norm2.bias"), epsilon);
     {
         nn::vk::ArenaScope mlp_scope(arena);
         const Tensor first = w.get(p + ".mlp.fc1.weight");
         Tensor hidden = take(arena, n, first.shape[0]);
         nn::linear(hidden, t, first, linear_options(w, p + ".mlp.fc1", nn::Act::GeluErf));
-        nn::linear(t, hidden, w.get(p + ".mlp.fc2.weight"), linear_options(w, p + ".mlp.fc2"));
+        if (layer_scale) {
+            nn::linear(t, hidden, w.get(p + ".mlp.fc2.weight"), linear_options(w, p + ".mlp.fc2"));
+        } else {
+            auto fo = linear_options(w, p + ".mlp.fc2");
+            fo.residual = x;
+            nn::linear(x, hidden, w.get(p + ".mlp.fc2.weight"), fo);
+        }
     }
-    if (layer_scale) nn::mul(t, t, w.get(p + ".ls2.gamma"));
-    nn::add(x, x, t);
+    if (layer_scale) {
+        nn::mul(t, t, w.get(p + ".ls2.gamma"));
+        nn::add(x, x, t);
+    }
+    if (output.valid() && output.ptr != x.ptr) nn::copy(output, x);
 }
 
 void descriptor(nn::vk::Arena& arena, const Weights& w, const Tensor& rgb,
                 const std::array<Tensor, 2>& maps) {
+    nn::Fp16Scope fp16(w.mixedPrecision());
     nn::vk::ArenaScope scope(arena);
     NN_CHECK(rgb.ndim == 3 && rgb.shape[2] == 3, "RoMa descriptor expects RGB [H,W,3]");
     const int gh = (int)rgb.shape[0] / 16, gw = (int)rgb.shape[1] / 16;
@@ -96,9 +131,11 @@ void descriptor(nn::vk::Arena& arena, const Weights& w, const Tensor& rgb,
         nn::patchify(patch, normalized, 16);
         nn::linear(x.slice0(5, patches), patch, w.get("f.patch_embed.proj.weight"), linear_options(w, "f.patch_embed.proj"));
     }
-    Tensor freqs = position_frequencies(arena, gh, gw, w.descriptorPeriods());
+    Tensor freqs = w.descriptorFreqs(gh, gw);
+    Tensor x_alt = nn::metal_enabled() ? take(arena, n, d) : Tensor{};
     for (int block = 0; block < 18; ++block) {
-        transformer_block(arena, w, "f.blocks." + std::to_string(block), x, 16, 1e-5f, freqs, 5, 1, true);
+        transformer_block(arena, w, "f.blocks." + std::to_string(block), x, 16, 1e-5f, freqs, 5, 1, true, x_alt);
+        if (x_alt.valid()) std::swap(x, x_alt);
         if (block == 11 || block == 17) {
             const Tensor out = maps[block == 11 ? 0 : 1];
             NN_CHECK(out.numel() == patches * d, "RoMa descriptor output has incompatible shape");

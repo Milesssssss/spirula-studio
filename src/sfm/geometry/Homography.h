@@ -15,35 +15,163 @@
 
 namespace sfm {
 
+// Oriented 4-point consistency: all 4 triples share one relative orientation sign.
+inline bool homography4Oriented2D(const Vec2 a[4], const Vec2 b[4]) {
+    constexpr int t[4][3] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}};
+    int ref = 0;
+    for (int k = 0; k < 4; k++) {
+        const Vec2& a0 = a[t[k][0]], &a1 = a[t[k][1]], &a2 = a[t[k][2]];
+        const Vec2& b0 = b[t[k][0]], &b1 = b[t[k][1]], &b2 = b[t[k][2]];
+        const double da = (a1.x - a0.x) * (a2.y - a0.y) - (a1.y - a0.y) * (a2.x - a0.x);
+        const double db = (b1.x - b0.x) * (b2.y - b0.y) - (b1.y - b0.y) * (b2.x - b0.x);
+        if (da == 0.0 || db == 0.0) return false;
+        const int s = ((da > 0) == (db > 0)) ? 1 : -1;
+        if (ref == 0) ref = s;
+        else if (s != ref) return false;
+    }
+    return true;
+}
+
+inline bool homography4Oriented3D(const Vec3 a[4], const Vec3 b[4]) {
+    constexpr int t[4][3] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}};
+    int ref = 0;
+    for (int k = 0; k < 4; k++) {
+        const double da = a[t[k][0]].dot(a[t[k][1]].cross(a[t[k][2]]));
+        const double db = b[t[k][0]].dot(b[t[k][1]].cross(b[t[k][2]]));
+        if (da == 0.0 || db == 0.0) return false;
+        const int s = ((da > 0) == (db > 0)) ? 1 : -1;
+        if (ref == 0) ref = s;
+        else if (s != ref) return false;
+    }
+    return true;
+}
+
+// Fast minimal 4-point DLT homography with orientation pre-check (zero heap allocs).
+inline SmallVec<Mat3, 1> estimateHomography4Fast(const std::vector<Vec2>& p1,
+                                                 const std::vector<Vec2>& p2,
+                                                 const std::vector<int>& idx) {
+    SmallVec<Mat3, 1> out;
+    if (idx.size() != 4) return out;
+    Vec2 pa[4], pb[4];
+    for (int k = 0; k < 4; k++) { pa[k] = p1[idx[k]]; pb[k] = p2[idx[k]]; }
+    if (!homography4Oriented2D(pa, pb)) return out;
+    Vec2 a[4], b[4];
+    const Mat3 T1 = hartleyNormalizeFixed<4>(p1, idx.data(), a);
+    const Mat3 T2 = hartleyNormalizeFixed<4>(p2, idx.data(), b);
+    double A[8][9] = {};
+    for (int i = 0; i < 4; i++) {
+        const double x1 = a[i].x, y1 = a[i].y, x2 = b[i].x, y2 = b[i].y;
+        double* r0 = A[2 * i];
+        double* r1 = A[2 * i + 1];
+        r0[0] = -x1; r0[1] = -y1; r0[2] = -1.0;
+        r0[6] = x2 * x1; r0[7] = x2 * y1; r0[8] = x2;
+        r1[3] = -x1; r1[4] = -y1; r1[5] = -1.0;
+        r1[6] = y2 * x1; r1[7] = y2 * y1; r1[8] = y2;
+    }
+    double nv[9];
+    if (nullSpaceGE9(A, 8, &nv, 1) < 1) return out;
+    Mat3 Hn;
+    for (int i = 0; i < 9; i++) Hn[i] = nv[i];
+    Mat3 H = mul(mul(inverse3(T2), Hn), T1);
+    if (std::fabs(H[8]) > 1e-12)
+        for (double& v : H) v /= H[8];
+    out.push_back(H);
+    return out;
+}
+
 // Hartley-normalized DLT homography H mapping image-1 points to image-2 points.
 inline std::vector<Mat3> estimateHomography(const std::vector<Vec2>& p1,
                                             const std::vector<Vec2>& p2,
                                             const std::vector<int>& idx) {
-    if (idx.size() < 4) return {};
-    std::vector<Vec2> a, b;
-    Mat3 T1 = hartleyNormalize(p1, idx, a);
-    Mat3 T2 = hartleyNormalize(p2, idx, b);
-
-    size_t n = idx.size();
-    std::vector<double> A(2 * n * 9, 0.0);
-    for (size_t i = 0; i < n; i++) {
-        double x1 = a[i].x, y1 = a[i].y, x2 = b[i].x, y2 = b[i].y;
-        double* r0 = &A[(2 * i) * 9];
-        double* r1 = &A[(2 * i + 1) * 9];
-        r0[0] = -x1; r0[1] = -y1; r0[2] = -1;
-        r0[6] = x2 * x1; r0[7] = x2 * y1; r0[8] = x2;
-        r1[3] = -x1; r1[4] = -y1; r1[5] = -1;
-        r1[6] = y2 * x1; r1[7] = y2 * y1; r1[8] = y2;
+    const size_t n = idx.size();
+    if (n < 4) return {};
+    double cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+    for (int i : idx) { cx1 += p1[i].x; cy1 += p1[i].y; cx2 += p2[i].x; cy2 += p2[i].y; }
+    const double inv_n = 1.0 / (double)n;
+    cx1 *= inv_n; cy1 *= inv_n; cx2 *= inv_n; cy2 *= inv_n;
+    double d1 = 0, d2 = 0;
+    for (int i : idx) {
+        const double dx1 = p1[i].x - cx1, dy1 = p1[i].y - cy1;
+        const double dx2 = p2[i].x - cx2, dy2 = p2[i].y - cy2;
+        d1 += std::sqrt(dx1 * dx1 + dy1 * dy1);
+        d2 += std::sqrt(dx2 * dx2 + dy2 * dy2);
     }
-    auto nv = nullVectors9(A, (int)(2 * n), 1);
-    if (nv.empty()) return {};
+    const double s1 = d1 * inv_n > 1e-12 ? std::sqrt(2.0) / (d1 * inv_n) : 1.0;
+    const double s2 = d2 * inv_n > 1e-12 ? std::sqrt(2.0) / (d2 * inv_n) : 1.0;
+    const Mat3 T1 = {s1, 0, -s1 * cx1, 0, s1, -s1 * cy1, 0, 0, 1};
+    const Mat3 T2 = {s2, 0, -s2 * cx2, 0, s2, -s2 * cy2, 0, 0, 1};
+    double nv[9];
+    if (n == 4) {
+        double A[8][9] = {};
+        for (int k = 0; k < 4; k++) {
+            const int i = idx[k];
+            const double x1 = s1 * (p1[i].x - cx1), y1 = s1 * (p1[i].y - cy1);
+            const double x2 = s2 * (p2[i].x - cx2), y2 = s2 * (p2[i].y - cy2);
+            A[2 * k][0] = -x1; A[2 * k][1] = -y1; A[2 * k][2] = -1.0;
+            A[2 * k][6] = x2 * x1; A[2 * k][7] = x2 * y1; A[2 * k][8] = x2;
+            A[2 * k + 1][3] = -x1; A[2 * k + 1][4] = -y1; A[2 * k + 1][5] = -1.0;
+            A[2 * k + 1][6] = y2 * x1; A[2 * k + 1][7] = y2 * y1; A[2 * k + 1][8] = y2;
+        }
+        if (nullSpaceGE9(A, 8, &nv, 1) < 1) return {};
+    } else {
+        double ata[81] = {};
+        for (int i : idx) {
+            const double x1 = s1 * (p1[i].x - cx1), y1 = s1 * (p1[i].y - cy1);
+            const double x2 = s2 * (p2[i].x - cx2), y2 = s2 * (p2[i].y - cy2);
+            const double u[3] = {-x1, -y1, -1.0};
+            const double w0[3] = {x2 * x1, x2 * y1, x2};
+            const double w1[3] = {y2 * x1, y2 * y1, y2};
+            for (int a = 0; a < 3; a++) {
+                for (int b = a; b < 3; b++) {
+                    const double uu = u[a] * u[b];
+                    ata[a * 9 + b] += uu;
+                    ata[(a + 3) * 9 + (b + 3)] += uu;
+                    ata[(a + 6) * 9 + (b + 6)] += w0[a] * w0[b] + w1[a] * w1[b];
+                }
+                for (int b = 0; b < 3; b++) {
+                    ata[a * 9 + (b + 6)] += u[a] * w0[b];
+                    ata[(a + 3) * 9 + (b + 6)] += u[a] * w1[b];
+                }
+            }
+        }
+        nullVectorAtA9(ata, nv);
+    }
     Mat3 Hn;
-    for (int i = 0; i < 9; i++) Hn[i] = nv[0][i];
+    for (int i = 0; i < 9; i++) Hn[i] = nv[i];
     // denormalize: H = T2^-1 Hn T1
     Mat3 H = mul(mul(inverse3(T2), Hn), T1);
     if (std::fabs(H[8]) > 1e-12)
         for (double& v : H) v /= H[8];
     return {H};
+}
+
+// Fast minimal 4-bearing DLT homography with orientation pre-check (zero heap allocs).
+inline SmallVec<Mat3, 1> estimateHomography4BearingFast(const std::vector<Vec3>& p1,
+                                                        const std::vector<Vec3>& p2,
+                                                        const std::vector<int>& idx) {
+    SmallVec<Mat3, 1> out;
+    if (idx.size() != 4) return out;
+    Vec3 a[4], b[4];
+    for (int k = 0; k < 4; k++) { a[k] = p1[idx[k]]; b[k] = p2[idx[k]]; }
+    if (!homography4Oriented3D(a, b)) return out;
+    double A[8][9] = {};
+    for (int i = 0; i < 4; i++) {
+        double* r0 = A[2 * i];
+        double* r1 = A[2 * i + 1];
+        r0[0] = -b[i].z * a[i].x; r0[1] = -b[i].z * a[i].y; r0[2] = -b[i].z * a[i].z;
+        r0[6] = b[i].x * a[i].x;  r0[7] = b[i].x * a[i].y;  r0[8] = b[i].x * a[i].z;
+        r1[3] = -b[i].z * a[i].x; r1[4] = -b[i].z * a[i].y; r1[5] = -b[i].z * a[i].z;
+        r1[6] = b[i].y * a[i].x;  r1[7] = b[i].y * a[i].y;  r1[8] = b[i].y * a[i].z;
+    }
+    double nv[9];
+    if (nullSpaceGE9(A, 8, &nv, 1) < 1) return out;
+    Mat3 H;
+    for (int i = 0; i < 9; i++) H[i] = nv[i];
+    int forward = 0;
+    for (int i = 0; i < 4; i++) forward += b[i].dot(mul(H, a[i])) > 0 ? 1 : -1;
+    if (forward < 0) for (double& v : H) v = -v;
+    out.push_back(H);
+    return out;
 }
 
 // Homography on unit bearings (D45). A world plane maps rays to rays --
@@ -57,23 +185,45 @@ inline std::vector<Mat3> estimateHomography(const std::vector<Vec2>& p1,
 inline std::vector<Mat3> estimateHomographyBearing(const std::vector<Vec3>& p1,
                                                    const std::vector<Vec3>& p2,
                                                    const std::vector<int>& idx) {
-    size_t n = idx.size();
+    const size_t n = idx.size();
     if (n < 4) return {};
-    std::vector<double> A(2 * n * 9, 0.0);
-    for (size_t i = 0; i < n; i++) {
-        const Vec3& a = p1[idx[i]];
-        const Vec3& b = p2[idx[i]];
-        double* r0 = &A[(2 * i) * 9];
-        double* r1 = &A[(2 * i + 1) * 9];
-        r0[0] = -b.z * a.x; r0[1] = -b.z * a.y; r0[2] = -b.z * a.z;
-        r0[6] = b.x * a.x;  r0[7] = b.x * a.y;  r0[8] = b.x * a.z;
-        r1[3] = -b.z * a.x; r1[4] = -b.z * a.y; r1[5] = -b.z * a.z;
-        r1[6] = b.y * a.x;  r1[7] = b.y * a.y;  r1[8] = b.y * a.z;
+    double nv[9];
+    if (n == 4) {
+        double A[8][9] = {};
+        for (int i = 0; i < 4; i++) {
+            const Vec3& a = p1[idx[i]];
+            const Vec3& b = p2[idx[i]];
+            A[2 * i][0] = -b.z * a.x; A[2 * i][1] = -b.z * a.y; A[2 * i][2] = -b.z * a.z;
+            A[2 * i][6] = b.x * a.x;  A[2 * i][7] = b.x * a.y;  A[2 * i][8] = b.x * a.z;
+            A[2 * i + 1][3] = -b.z * a.x; A[2 * i + 1][4] = -b.z * a.y; A[2 * i + 1][5] = -b.z * a.z;
+            A[2 * i + 1][6] = b.y * a.x;  A[2 * i + 1][7] = b.y * a.y;  A[2 * i + 1][8] = b.y * a.z;
+        }
+        if (nullSpaceGE9(A, 8, &nv, 1) < 1) return {};
+    } else {
+        double ata[81] = {};
+        for (int idx_i : idx) {
+            const Vec3& a = p1[idx_i];
+            const Vec3& b = p2[idx_i];
+            const double u[3] = {-b.z * a.x, -b.z * a.y, -b.z * a.z};
+            const double w0[3] = {b.x * a.x, b.x * a.y, b.x * a.z};
+            const double w1[3] = {b.y * a.x, b.y * a.y, b.y * a.z};
+            for (int r = 0; r < 3; r++) {
+                for (int c = r; c < 3; c++) {
+                    const double uu = u[r] * u[c];
+                    ata[r * 9 + c] += uu;
+                    ata[(r + 3) * 9 + (c + 3)] += uu;
+                    ata[(r + 6) * 9 + (c + 6)] += w0[r] * w0[c] + w1[r] * w1[c];
+                }
+                for (int c = 0; c < 3; c++) {
+                    ata[r * 9 + (c + 6)] += u[r] * w0[c];
+                    ata[(r + 3) * 9 + (c + 6)] += u[r] * w1[c];
+                }
+            }
+        }
+        nullVectorAtA9(ata, nv);
     }
-    auto nv = nullVectors9(A, (int)(2 * n), 1);
-    if (nv.empty()) return {};
     Mat3 H;
-    for (int i = 0; i < 9; i++) H[i] = nv[0][i];
+    for (int i = 0; i < 9; i++) H[i] = nv[i];
     int forward = 0;
     for (size_t i = 0; i < n; i++)
         forward += p2[idx[i]].dot(mul(H, p1[idx[i]])) > 0 ? 1 : -1;
@@ -105,11 +255,13 @@ inline Vec2 applyH(const Mat3& H, const Vec2& p) {
     return {q.x / q.z, q.y / q.z};
 }
 
-// Symmetric transfer error: |b - H a|^2 + |a - H^-1 b|^2.
-inline double symmetricTransferSq(const Mat3& H, const Mat3& Hinv, const Vec2& a, const Vec2& b) {
+// Symmetric transfer error: |b - H a|^2 + |a - H^-1 b|^2, with optional early clip.
+inline double symmetricTransferSq(const Mat3& H, const Mat3& Hinv, const Vec2& a, const Vec2& b,
+                                  double threshold_sq = std::numeric_limits<double>::infinity()) {
     Vec2 hb = applyH(H, a);
-    Vec2 ha = applyH(Hinv, b);
     double d1 = (hb.x - b.x) * (hb.x - b.x) + (hb.y - b.y) * (hb.y - b.y);
+    if (d1 >= threshold_sq && threshold_sq <= 1e30) return threshold_sq;
+    Vec2 ha = applyH(Hinv, b);
     double d2 = (ha.x - a.x) * (ha.x - a.x) + (ha.y - a.y) * (ha.y - a.y);
     return d1 + d2;
 }

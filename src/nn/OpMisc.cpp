@@ -1,6 +1,7 @@
 // Launchers for the elementwise, resample, gather and shuffle kernels.
 
 #include "nn/core/Error.h"
+#include "nn/OpMetal.h"
 #include "nn/Ops.h"
 #include "nn/vk/Stream.h"
 
@@ -470,6 +471,7 @@ static void resize_op(const char* entry, const Tensor& out, const Tensor& in,
 }
 
 void resize_bilinear(const Tensor& out, const Tensor& in, bool align_corners) {
+    if (metal_resize_bilinear(out, in, align_corners)) return;
     resize_op("resample.resize_bilinear", out, in, align_corners);
 }
 void resize_bicubic(const Tensor& out, const Tensor& in) {

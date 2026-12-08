@@ -144,14 +144,14 @@ inline FocalScore focalInliers(const std::vector<FeatureSet>& feats,
             ro.max_error = tvopt.ransac.max_error *
                            (0.5 * (feats[i].pixelScale() + feats[j].pixelScale())) / focal;
             ro.max_num_trials = std::min(ro.max_num_trials, 2000);
+            ro.sprt_min_eps = 0.10;
+            detail::BearingSoA soa(b1, b2, ro.seed);
+            detail::EssentialBlockResidual res{soa};
             auto fit = [&](const std::vector<int>& s2) {
-                return estimateEpipolar7Bearing(b1, b2, s2);
+                return estimateEpipolar7BearingFast(b1, b2, s2);
             };
             auto refit = [&](const std::vector<int>& s2) {
                 return estimateEpipolar8Bearing(b1, b2, s2);
-            };
-            auto res = [&](const Mat3& E, int k) {
-                return sampsonSqBearing(E, b1[k], b2[k]);
             };
             RansacReport<Mat3> rep = loransac<Mat3>(n, 7, fit, refit, res, ro);
             if (rep.num_inliers < tvopt.min_num_inliers) continue;
@@ -425,11 +425,15 @@ inline FocalVoteReport focalFromEpipolar(const std::vector<FeatureSet>& feats,
             ro.max_error = tvopt.ransac.max_error *
                            0.5 * (feats[i].pixelScale() + feats[j].pixelScale());
             ro.max_num_trials = std::min(ro.max_num_trials, 2000);
-            auto fit = [&](const std::vector<int>& s2) { return estimateFundamental7(x1, x2, s2); };
+            ro.sprt_min_eps = 0.10;
+            detail::PixelSoA soa(x1, x2, ro.seed);
+            detail::FundamentalBlockResidual res{soa};
+            auto fit = [&](const std::vector<int>& s2) {
+                return estimateFundamental7Fast(x1, x2, s2);
+            };
             auto refit = [&](const std::vector<int>& s2) {
                 return estimateFundamental8(x1, x2, s2);
             };
-            auto res = [&](const Mat3& F, int k) { return sampsonSq(F, x1[k], x2[k]); };
             RansacReport<Mat3> r = loransac<Mat3>(n, 7, fit, refit, res, ro);
             if (r.num_inliers < std::max(30, tvopt.min_num_inliers)) continue;
             const double v = focalVote(r.model, cam.focal(), cam.cx, cam.cy, fo);

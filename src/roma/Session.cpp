@@ -4,12 +4,14 @@
 #include "roma/model/Descriptor.h"
 #include "roma/model/Layers.h"
 #include "nn/core/Error.h"
+#include "nn/core/Parallel.h"
 #include "nn/io/Resize.h"
 #include "nn/io/StageDump.h"
 #include "nn/vk/Context.h"
 #include "nn/vk/Stream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <unordered_map>
@@ -19,8 +21,19 @@ namespace spirula::roma {
 namespace {
 
 void validate_rgb(const float* rgb, int w, int h) {
-    for (size_t i = 0; i < (size_t)w * h * 3; ++i)
-        NN_CHECK(std::isfinite(rgb[i]) && rgb[i] >= 0 && rgb[i] <= 1, "RoMa input RGB must be finite in [0,1]");
+    const int64_t total = (int64_t)w * h * 3;
+    std::atomic<bool> bad{false};
+    nn::parallel_for(total, [&](int64_t lo, int64_t hi) {
+        if (bad.load(std::memory_order_relaxed)) return;
+        for (int64_t i = lo; i < hi; ++i) {
+            const float v = rgb[i];
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                bad.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }, 65536);
+    NN_CHECK(!bad.load(), "RoMa input RGB must be finite in [0,1]");
 }
 
 Tensor upload(Arena& arena, const float* rgb, int w, int h, int wo, int ho, Tensor out = {}) {
@@ -34,17 +47,29 @@ uint64_t aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 uint64_t headroom(uint64_t budget, uint64_t used) { return budget > used ? budget - used : 0; }
 
 struct CachedImage {
-    nn::vk::DevicePtr allocation = 0;
+    nn::vk::DevicePtr allocation = 0, fine_alloc = 0;
     Tensor low, high;
     DescriptorFeatures features;
+    FineFeatures low_fine, high_fine;
     int width, height;
-    uint64_t bytes, used = 0;
-    bool ready = false;
+    uint64_t bytes, fine_bytes = 0, used = 0;
+    bool ready = false, low_fine_ready = false, high_fine_ready = false;
 
     static uint64_t payloadBytes(const MatchOptions& options) {
         return aligned((uint64_t)options.low_width * options.low_height * 3 * sizeof(float)) +
             aligned((uint64_t)options.high_width * options.high_height * 3 * sizeof(float)) +
             2 * aligned((uint64_t)(options.low_width / 16) * (options.low_height / 16) * 1024 * sizeof(float));
+    }
+
+    static uint64_t fineLevelBytes(int h, int w) {
+        return aligned((uint64_t)h * w * 64 * sizeof(float)) +
+            aligned((uint64_t)(h / 2) * (w / 2) * 128 * sizeof(float)) +
+            aligned((uint64_t)(h / 4) * (w / 4) * 256 * sizeof(float));
+    }
+
+    static uint64_t finePayloadBytes(const MatchOptions& options) {
+        return fineLevelBytes(options.low_height, options.low_width) +
+            (options.high_width ? fineLevelBytes(options.high_height, options.high_width) : 0);
     }
 
     CachedImage(int w, int h, const MatchOptions& options) : width(w), height(h), bytes(payloadBytes(options)) {
@@ -60,7 +85,37 @@ struct CachedImage {
         for (auto& feature : features) feature = take(options.low_height / 16, options.low_width / 16, 1024);
     }
 
-    ~CachedImage() { nn::vk::device_free(allocation); }
+    void allocFine(const MatchOptions& options) {
+        if (fine_alloc) return;
+        fine_bytes = finePayloadBytes(options);
+        fine_alloc = nn::vk::device_alloc(fine_bytes, "roma fine features");
+        uint64_t offset = 0;
+        auto take = [&](int h, int w, int channels) {
+            Tensor out(fine_alloc + offset, DType::F32, h, w, channels);
+            offset += aligned(out.bytes());
+            return out;
+        };
+        const int ch[] = {64, 128, 256};
+        for (int l = 0; l < 3; ++l) low_fine[l] = take(options.low_height >> l, options.low_width >> l, ch[l]);
+        if (options.high_width)
+            for (int l = 0; l < 3; ++l) high_fine[l] = take(options.high_height >> l, options.high_width >> l, ch[l]);
+        low_fine_ready = high_fine_ready = false;
+    }
+
+    void releaseFine() {
+        if (!fine_alloc) return;
+        nn::vk::device_free(fine_alloc);
+        fine_alloc = 0;
+        fine_bytes = 0;
+        low_fine = {};
+        high_fine = {};
+        low_fine_ready = high_fine_ready = false;
+    }
+
+    ~CachedImage() {
+        releaseFine();
+        nn::vk::device_free(allocation);
+    }
 
     bool matches(int w, int h, const MatchOptions& options) const {
         return ready && width == w && height == h && low.shape[0] == options.low_height &&
@@ -77,14 +132,27 @@ Prediction download(const PredictionMaps& maps, float saturation) {
     std::vector<float> confidence(n * 4);
     nn::tensor_to_host(maps.warp, out.warp.data(), (int64_t)out.warp.size());
     nn::tensor_to_host(maps.confidence, confidence.data(), (int64_t)confidence.size());
-    for (float v : out.warp) NN_CHECK(std::isfinite(v), "RoMa produced a nonfinite warp");
-    for (size_t i = 0; i < n; ++i) {
-        for (int c = 0; c < 4; ++c) NN_CHECK(std::isfinite(confidence[i * 4 + c]), "RoMa produced nonfinite confidence");
-        const float logit = confidence[i * 4];
-        out.overlap[i] = logit >= 0 ? 1 / (1 + std::exp(-logit)) : std::exp(logit) / (1 + std::exp(logit));
-        if (saturation >= 0 && out.overlap[i] > saturation) out.overlap[i] = 1;
-        for (int c = 0; c < 3; ++c) out.precision[i * 3 + c] = confidence[i * 4 + c + 1];
-    }
+    std::atomic<bool> bad_warp{false}, bad_conf{false};
+    nn::parallel_for((int64_t)n, [&](int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+            if (!std::isfinite(out.warp[(size_t)i * 2]) || !std::isfinite(out.warp[(size_t)i * 2 + 1]))
+                bad_warp.store(true, std::memory_order_relaxed);
+            const float* cf = confidence.data() + (size_t)i * 4;
+            if (!std::isfinite(cf[0]) || !std::isfinite(cf[1]) || !std::isfinite(cf[2]) || !std::isfinite(cf[3])) {
+                bad_conf.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            const float logit = cf[0];
+            float p = logit >= 0 ? 1.0f / (1.0f + std::exp(-logit)) : std::exp(logit) / (1.0f + std::exp(logit));
+            if (saturation >= 0 && p > saturation) p = 1.0f;
+            out.overlap[(size_t)i] = p;
+            out.precision[(size_t)i * 3] = cf[1];
+            out.precision[(size_t)i * 3 + 1] = cf[2];
+            out.precision[(size_t)i * 3 + 2] = cf[3];
+        }
+    }, 8192);
+    NN_CHECK(!bad_warp.load(), "RoMa produced a nonfinite warp");
+    NN_CHECK(!bad_conf.load(), "RoMa produced nonfinite confidence");
     return out;
 }
 
@@ -95,16 +163,39 @@ struct Session::Impl {
     Arena arena{"roma"};
     std::unordered_map<uint64_t, std::unique_ptr<CachedImage>> images;
     FeatureCacheStatistics cache;
+    uint64_t fine_bytes_total = 0;
     std::optional<uint64_t> cache_budget;
     uint64_t clock = 0;
 
+    void dropFine(CachedImage& entry) {
+        if (!entry.fine_alloc) return;
+        cache.bytes -= entry.fine_bytes;
+        fine_bytes_total -= entry.fine_bytes;
+        entry.releaseFine();
+        ++cache.evictions;
+    }
+
+    bool evictFine(const uint64_t* protected_ids) {
+        auto victim = images.end();
+        for (auto it = images.begin(); it != images.end(); ++it) {
+            if (!it->second->fine_alloc) continue;
+            if (protected_ids && (it->first == protected_ids[0] || it->first == protected_ids[1])) continue;
+            if (victim == images.end() || it->second->used < victim->second->used) victim = it;
+        }
+        if (victim == images.end()) return false;
+        dropFine(*victim->second);
+        return true;
+    }
+
     void erase(decltype(images)::iterator it) {
-        cache.bytes -= it->second->bytes;
+        cache.bytes -= it->second->bytes + it->second->fine_bytes;
+        fine_bytes_total -= it->second->fine_bytes;
         images.erase(it);
         ++cache.evictions;
     }
 
     bool evict(const uint64_t* protected_ids) {
+        if (evictFine(protected_ids)) return true;
         auto victim = images.end();
         for (auto it = images.begin(); it != images.end(); ++it) {
             if (protected_ids && (it->first == protected_ids[0] || it->first == protected_ids[1])) continue;
@@ -113,6 +204,23 @@ struct Session::Impl {
         if (victim == images.end()) return false;
         erase(victim);
         return true;
+    }
+
+    void ensureFine(CachedImage* entry, const MatchOptions& options, const uint64_t* protected_ids) {
+        if (!entry || entry->fine_alloc) return;
+        const uint64_t need = CachedImage::finePayloadBytes(options);
+        const uint64_t fine_limit = cache.limit_bytes / 2;
+        if (need == 0 || need > fine_limit || need > cache.limit_bytes) return;
+        while (fine_bytes_total + need > fine_limit)
+            if (!evictFine(protected_ids)) return;
+        if (!trim(cache.limit_bytes - need, protected_ids)) return;
+        const auto max_allocations = nn::vk::Context::get().limits().maxMemoryAllocationCount;
+        while (nn::vk::Allocator::get().allocationCount() >= max_allocations)
+            if (!evict(protected_ids)) return;
+        entry->allocFine(options);
+        cache.bytes += need;
+        fine_bytes_total += need;
+        cache.peak_bytes = std::max(cache.peak_bytes, cache.bytes);
     }
 
     bool trim(uint64_t limit, const uint64_t* protected_ids = nullptr) {
@@ -155,7 +263,9 @@ Session::~Session() { unload(); delete impl_; }
 
 InferencePrecision Session::resolvePrecision(InferencePrecision precision) {
     if (precision == InferencePrecision::Automatic)
-        return nn::coop_matrix_enabled() ? InferencePrecision::Mixed : InferencePrecision::Float32;
+        return (nn::coop_matrix_enabled() || nn::metal_enabled())
+                   ? InferencePrecision::Mixed
+                   : InferencePrecision::Float32;
     NN_CHECK(precision == InferencePrecision::Float32 || precision == InferencePrecision::Mixed, "unknown RoMa precision");
     return precision;
 }
@@ -194,6 +304,7 @@ void Session::setFeatureCacheBudget(std::optional<uint64_t> bytes) {
 void Session::clearFeatureCache() {
     impl_->images.clear();
     impl_->cache.bytes = 0;
+    impl_->fine_bytes_total = 0;
 }
 
 FeatureCacheStatistics Session::featureCacheStatistics() const { return impl_->cache; }
@@ -288,6 +399,12 @@ PairPrediction Session::matchImpl(const float* a, int width_a, int height_a,
         descriptor(arena, impl_->weights, entry->low, entry->features);
         entry->ready = true;
     }
+    for (auto* entry : cached) impl_->ensureFine(entry, options, image_ids);
+    auto fine_slot = [](CachedImage* e, bool hi) -> FineFeatureSlot {
+        if (!e || !e->fine_alloc) return {};
+        return hi ? FineFeatureSlot{&e->high_fine, &e->high_fine_ready}
+                  : FineFeatureSlot{&e->low_fine, &e->low_fine_ready};
+    };
     forward(arena, impl_->weights, low_a, low_b, high_a, high_b, ab, ba,
               [&](const char* stage, const PredictionMaps& maps) {
                   const std::string prefix(stage);
@@ -295,7 +412,10 @@ PairPrediction Session::matchImpl(const float* a, int width_a, int height_a,
                   dump.tensor((prefix + "_confidence").c_str(), maps.confidence,
                               {maps.confidence.shape[0], maps.confidence.shape[1], maps.confidence.shape[2]});
                   if (options.progress) options.progress(stage);
-              }, cached[0] ? &cached[0]->features : nullptr, cached[1] ? &cached[1]->features : nullptr);
+              }, cached[0] ? &cached[0]->features : nullptr, cached[1] ? &cached[1]->features : nullptr,
+              fine_slot(cached[0], false), fine_slot(cached[1], false),
+              high ? fine_slot(cached[0], true) : FineFeatureSlot{},
+              high ? fine_slot(cached[1], true) : FineFeatureSlot{});
     PairPrediction out;
     out.forward = download(ab, options.overlap_saturation);
     if (options.bidirectional) out.backward = download(ba, options.overlap_saturation);

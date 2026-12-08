@@ -17,16 +17,26 @@ PredictionMaps prediction(Arena& arena, int h, int w, int confidence_channels = 
 void refinement_pass(Arena& arena, const Weights& weights, const Tensor& a, const Tensor& b,
                       const PredictionMaps& previous_ab, const PredictionMaps& previous_ba,
                       const PredictionMaps& out_ab, const PredictionMaps& out_ba,
-                      bool high, const StageObserver& observer) {
+                      bool high, const StageObserver& observer,
+                      FineFeatureSlot slot_a, FineFeatureSlot slot_b) {
     ArenaScope scope(arena);
     const int h = (int)a.shape[0], w = (int)a.shape[1];
     const bool bidirectional = out_ba.warp.valid();
     std::array<Tensor, 3> features[2];
     const int channels[] = {64, 128, 256};
+    const FineFeatureSlot slots[] = {slot_a, slot_b};
     for (int view = 0; view < 2; ++view) {
-        for (int level = 0; level < 3; ++level)
-            features[view][level] = map(arena, h >> level, w >> level, channels[level]);
-        fine_features(arena, weights, view ? b : a, features[view]);
+        if (slots[view].features) {
+            features[view] = *slots[view].features;
+            if (!slots[view].ready || !*slots[view].ready) {
+                fine_features(arena, weights, view ? b : a, features[view]);
+                if (slots[view].ready) *slots[view].ready = true;
+            }
+        } else {
+            for (int level = 0; level < 3; ++level)
+                features[view][level] = map(arena, h >> level, w >> level, channels[level]);
+            fine_features(arena, weights, view ? b : a, features[view]);
+        }
     }
     PredictionMaps current[] = {previous_ab, previous_ba};
     for (int level = 2; level >= 0; --level) {
@@ -39,9 +49,12 @@ void refinement_pass(Arena& arena, const Weights& weights, const Tensor& a, cons
             nn::resize_bilinear(resized.warp, prev.warp, false);
             nn::resize_bilinear(resized.confidence, prev.confidence, false);
             if (high && level == 2) {
-                const float values[] = {1, 0, 0, 0};
-                Tensor mask = nn::arena_tensor(arena, DType::F32, 4);
-                nn::tensor_from_host(mask, values, 4);
+                Tensor mask = weights.has("high.conf_mask") ? weights.get("high.conf_mask") : Tensor{};
+                if (!mask.valid()) {
+                    const float values[] = {1, 0, 0, 0};
+                    mask = nn::arena_tensor(arena, DType::F32, 4);
+                    nn::tensor_from_host(mask, values, 4);
+                }
                 nn::mul(resized.confidence, resized.confidence, mask);
             }
             refine(arena, weights, patch, features[direction][level], features[1 - direction][level],
@@ -61,7 +74,10 @@ void forward(Arena& arena, const Weights& weights, const Tensor& low_a, const Te
               const Tensor& high_a, const Tensor& high_b,
               const PredictionMaps& output_ab, const PredictionMaps& output_ba,
               const StageObserver& observer,
-              const DescriptorFeatures* descriptor_a, const DescriptorFeatures* descriptor_b) {
+              const DescriptorFeatures* descriptor_a, const DescriptorFeatures* descriptor_b,
+              FineFeatureSlot low_fine_a, FineFeatureSlot low_fine_b,
+              FineFeatureSlot high_fine_a, FineFeatureSlot high_fine_b) {
+    nn::Fp16Scope fp16(weights.mixedPrecision());
     ArenaScope scope(arena);
     auto valid_pair = [](const Tensor& a, const Tensor& b, int granularity) {
         return a.valid() && b.valid() && a.dtype == DType::F32 && b.dtype == DType::F32 &&
@@ -120,8 +136,10 @@ void forward(Arena& arena, const Weights& weights, const Tensor& low_a, const Te
     }
     PredictionMaps low[] = {high ? prediction(arena, h, w) : output_ab, {}};
     if (bidirectional) low[1] = high ? prediction(arena, h, w) : output_ba;
-    refinement_pass(arena, weights, low_a, low_b, coarse[0], coarse[1], low[0], low[1], false, observer);
-    if (high) refinement_pass(arena, weights, high_a, high_b, low[0], low[1], output_ab, output_ba, true, observer);
+    refinement_pass(arena, weights, low_a, low_b, coarse[0], coarse[1], low[0], low[1], false,
+                    observer, low_fine_a, low_fine_b);
+    if (high) refinement_pass(arena, weights, high_a, high_b, low[0], low[1], output_ab, output_ba,
+                              true, observer, high_fine_a, high_fine_b);
 }
 
 }  // namespace spirula::roma

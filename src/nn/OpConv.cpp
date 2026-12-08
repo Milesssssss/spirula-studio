@@ -2,6 +2,7 @@
 // through im2col + GEMM and what the chunking is for.
 
 #include "nn/core/Error.h"
+#include "nn/OpMetal.h"
 #include "nn/Ops.h"
 #include "nn/vk/Stream.h"
 
@@ -78,6 +79,8 @@ void conv2d(vk::Arena& arena, const Tensor& out, const Tensor& in, const Tensor&
         linear(out.view(Ho * Wo, Co), in.view(Hi * Wi, Ci), w, lo);
         return;
     }
+
+    if (metal_conv2d(out, in, w_in, kh, kw, o)) return;
 
     // Chunking bounds the column buffer and the output slice, but im2col reads
     // the source at arbitrary positions, so that one has to fit whole.
@@ -241,6 +244,7 @@ void patch_gather(const Tensor& out, const Tensor& in, const Tensor& centers, in
 void conv2d_depthwise(const Tensor& out, const Tensor& in, const Tensor& w_in, int kh,
                       int kw, const ConvOpts& o) {
     NN_CHECK(out.ndim == 3 && in.ndim == 3, "conv2d_depthwise expects [H, W, C]");
+    if (metal_conv2d_depthwise(out, in, w_in, kh, kw, o)) return;
     const Tensor w = w_in.asMatrix();  // [C, kh*kw] from the checkpoint's [C,1,kh,kw]
     const KernelName entry = span_entry("conv.conv2d_depthwise", {out, in, w});
     DepthwiseParams p{};

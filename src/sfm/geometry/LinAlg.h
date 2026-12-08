@@ -202,6 +202,97 @@ inline std::vector<std::array<double, 9>> nullSpaceQR9(const std::vector<double>
     return out;
 }
 
+// Small fixed-capacity stack buffer for minimal solvers (zero heap allocs).
+template <class T, int MaxN>
+struct SmallVec {
+    T data[MaxN];
+    int count = 0;
+    void push_back(const T& v) { data[count++] = v; }
+    const T* begin() const { return data; }
+    const T* end() const { return data + count; }
+    bool empty() const { return count == 0; }
+    int size() const { return count; }
+    const T& operator[](int i) const { return data[i]; }
+};
+
+// Full-pivot Gaussian elimination null space of an m x 9 matrix (m < 9).
+// Returns the number of orthonormal null vectors written to out[0..count-1].
+inline int nullSpaceGE9(double (*A)[9], int m, double (*out)[9], int count) {
+    int col_perm[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    double scale = 0;
+    for (int r = 0; r < m; r++)
+        for (int c = 0; c < 9; c++) scale = std::max(scale, std::fabs(A[r][c]));
+    if (!(scale > 0)) return 0;
+    const double piv_tol = 1e-13 * scale;
+    const double fast_tol = 1e-6 * scale;
+
+    for (int k = 0; k < m; k++) {
+        int pr = k, pc = k;
+        double best = 0;
+        for (int r = k; r < m; r++) {
+            double v = std::fabs(A[r][k]);
+            if (v > best) { best = v; pr = r; }
+        }
+        if (best < fast_tol) {
+            for (int r = k; r < m; r++)
+                for (int c = k + 1; c < 9; c++) {
+                    double v = std::fabs(A[r][c]);
+                    if (v > best) { best = v; pr = r; pc = c; }
+                }
+        }
+        if (!(best > piv_tol)) return 0;
+        if (pr != k)
+            for (int c = k; c < 9; c++) std::swap(A[k][c], A[pr][c]);
+        if (pc != k) {
+            for (int r = 0; r < m; r++) std::swap(A[r][k], A[r][pc]);
+            std::swap(col_perm[k], col_perm[pc]);
+        }
+        const double inv_p = 1.0 / A[k][k];
+        for (int r = k + 1; r < m; r++) {
+            const double f = A[r][k] * inv_p;
+            if (f == 0.0) continue;
+            for (int c = k + 1; c < 9; c++) A[r][c] -= f * A[k][c];
+        }
+    }
+
+    const int nvec = std::min(count, 9 - m);
+    for (int v = 0; v < nvec; v++) {
+        const int free_c = m + v;
+        double x[9] = {};
+        x[free_c] = 1.0;
+        for (int k = m - 1; k >= 0; k--) {
+            double s = A[k][free_c];
+            for (int j = k + 1; j < m; j++) s += A[k][j] * x[j];
+            x[k] = -s / A[k][k];
+        }
+        for (int j = 0; j < 9; j++) out[v][col_perm[j]] = x[j];
+        for (int prev = 0; prev < v; prev++) {
+            double d = 0;
+            for (int j = 0; j < 9; j++) d += out[v][j] * out[prev][j];
+            for (int j = 0; j < 9; j++) out[v][j] -= d * out[prev][j];
+        }
+        double n2 = 0;
+        for (int j = 0; j < 9; j++) n2 += out[v][j] * out[v][j];
+        if (!(n2 > 1e-300)) return 0;
+        const double inv_n = 1.0 / std::sqrt(n2);
+        for (int j = 0; j < 9; j++) out[v][j] *= inv_n;
+    }
+    return nvec;
+}
+
+// Smallest eigenvector of a symmetric 9x9 normal matrix (upper triangle filled).
+inline bool nullVectorAtA9(double ata[81], double out[9]) {
+    for (int i = 0; i < 9; i++)
+        for (int j = 0; j < i; j++) ata[i * 9 + j] = ata[j * 9 + i];
+    double w[9], V[81];
+    jacobiEigenSymmetric(ata, 9, w, V);
+    int mi = 0;
+    for (int i = 1; i < 9; i++)
+        if (w[i] < w[mi]) mi = i;
+    for (int r = 0; r < 9; r++) out[r] = V[r * 9 + mi];
+    return true;
+}
+
 // Right null vector(s) of an m x 9 matrix A: the eigenvectors of A^T A with the
 // `count` smallest eigenvalues, smallest first. Returns count vectors of len 9.
 inline std::vector<std::array<double, 9>> nullVectors9(const std::vector<double>& A, int m,
@@ -260,7 +351,8 @@ struct Svd3 {
 inline Svd3 svd3(const Mat3& A) {
     // V and s^2 from eigen(A^T A)
     Mat3 AtA = mul(transpose(A), A);
-    std::vector<double> M(AtA.begin(), AtA.end()), w, Vv;
+    double M[9], w[3], Vv[9];
+    for (int i = 0; i < 9; i++) M[i] = AtA[i];
     jacobiEigenSymmetric(M, 3, w, Vv);
     int idx[3] = {0, 1, 2};
     std::sort(idx, idx + 3, [&](int a, int b) { return w[a] > w[b]; });

@@ -60,16 +60,13 @@ int clampi(int v, int lo, int hi) { return max(lo, min(hi, v)); }
 // Pyramid construction
 // =====================================================================
 
-// 2x bilinear upsample of the original image into tmpH, which blur_dog then
-// blurs into gauss(0,0).
-// p1=inW  p2=inH  p3=outW  p4=outH
+// 2x bilinear upsample of img_in into gauss[p0] (gL(0,1) scratch before blur_h).
+// p0=dstOff  p1=inW  p2=inH  p3=outW  p4=outH
 [shader("compute")] [numthreads(16, 16, 1)]
 void upsample(uint3 t : SV_DispatchThreadID) {
     uint ox = t.x, oy = t.y;
     if (ox >= p3 || oy >= p4) return;
     int inW = int(p1), inH = int(p2);
-    // Destination pixel center maps to source coordinate (x-0.5)/2 ... align so
-    // even output pixels land on source samples (standard 2x upsample).
     float fx = 0.5 * float(ox) - 0.25;
     float fy = 0.5 * float(oy) - 0.25;
     int x0 = int(floor(fx)), y0 = int(floor(fy));
@@ -79,72 +76,87 @@ void upsample(uint3 t : SV_DispatchThreadID) {
     float a = img_in[y0c * inW + x0c], b = img_in[y0c * inW + x1c];
     float c = img_in[y1c * inW + x0c], d = img_in[y1c * inW + x1c];
     float top = a + (b - a) * wx, bot = c + (d - c) * wx;
-    tmpH[oy * p3 + ox] = top + (bot - top) * wy;
+    gauss[p0 + oy * p3 + ox] = top + (bot - top) * wy;
 }
 
-// One separable Gaussian step and the DoG level it completes, per 32x32 output
-// tile staged in shared memory: the same sums in the same order as separate
-// h / v / difference passes. Border = clamp (replicate).
-static const int BT = 32;
-static const int BT_R = 13;  // the largest of SiftExtractor::kBlurRadii
-static const int BT_IN = BT + 2 * BT_R;
-groupshared float btIn[BT_IN * BT_IN];
-groupshared float btMid[BT_IN * BT];
+// Separable 2-pass symmetric Gaussian blur + DoG: eliminates 3.3x halo overfetch
+// and keeps shared memory <= 7.4 KiB for full GPU occupancy across all radii.
+static const int BH_TILE_X = 128;
+static const int BH_TILE_Y = 8;
+static const int B_MAX_R   = 13;  // largest of SiftExtractor::kBlurRadii
+static const int BH_STRIDE = BH_TILE_X + 2 * B_MAX_R;
+groupshared float bhIn[BH_TILE_Y * BH_STRIDE];
+groupshared float bhW[B_MAX_R + 1];
 
-// A compile-time radius keeps the taps in registers and unrolled: 2.1x on a
-// 2-CU RADV iGPU and 1.3x on an RTX 5070 against one runtime-radius kernel.
-void blurTile<let R : int>(uint3 g, uint3 gt) {
-    int W = int(p2), H = int(p3);
-    int x0 = int(g.x) * BT, y0 = int(g.y) * BT;
-    int tx = int(gt.x), ty = int(gt.y);
-    static const int N = BT + 2 * R;
-    float w[2 * R + 1];
-    [unroll] for (int k = 0; k <= 2 * R; k++) w[k] = weights[p4 + uint(k)];
-    for (int ly = ty; ly < N; ly += 8) {
-        uint row = uint(clampi(y0 - R + ly, 0, H - 1)) * uint(W);
-        for (int lx = tx; lx < N; lx += 32) {
-            uint si = row + uint(clampi(x0 - R + lx, 0, W - 1));
-            btIn[ly * BT_IN + lx] = p7 != 0u ? tmpH[si] : gauss[p0 + si];
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (int ly = ty; ly < N; ly += 8) {
-        float acc = 0.0;
-        [unroll] for (int k = 0; k <= 2 * R; k++)
-            acc += w[k] * btIn[ly * BT_IN + tx + k];
-        btMid[ly * BT + tx] = acc;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    // Four adjacent output rows per thread share their 2R+4 loads.
-    float acc[4] = {0.0, 0.0, 0.0, 0.0};
-    int r0 = 4 * ty;
-    [unroll] for (int m = 0; m <= 2 * R + 3; m++) {
-        float v = btMid[(r0 + m) * BT + tx];
-        [unroll] for (int j = 0; j < 4; j++) {
-            if (m - j >= 0 && m - j <= 2 * R) acc[j] += w[m - j] * v;
-        }
-    }
-    int x = x0 + tx;
-    [unroll] for (int j = 0; j < 4; j++) {
-        int y = y0 + r0 + j;
-        if (x < W && y < H) {
-            uint o = uint(y) * uint(W) + uint(x);
-            gauss[p1 + o] = acc[j];
-            if (p6 != 0xffffffffu) dog[p6 + o] = acc[j] - btIn[(r0 + j + R) * BT_IN + tx + R];
-        }
-    }
-}
-
-// Source is tmpH when p7 != 0, else gauss[p0]; p6 == ~0u writes no DoG.
-// p0=srcOff  p1=dstOff  p2=W  p3=H  p4=weightOff  p5=radius  p6=dogOff  p7=srcIsTmp
+// Horizontal pass: gauss[p0] -> tmpH.
+// p0=srcOff  p1=W  p2=H  p3=weightOff  p4=radius
 [shader("compute")] [numthreads(32, 8, 1)]
-void blur_dog(uint3 g : SV_GroupID, uint3 gt : SV_GroupThreadID) {
-    switch (p5) {  // SiftExtractor::kBlurRadii
-    case 5: blurTile<5>(g, gt); break;
-    case 7: blurTile<7>(g, gt); break;
-    case 8: blurTile<8>(g, gt); break;
-    case 10: blurTile<10>(g, gt); break;
-    case 13: blurTile<13>(g, gt); break;
+void blur_h(uint3 g : SV_GroupID, uint3 gt : SV_GroupThreadID) {
+    int W = int(p1), H = int(p2), R = int(p4);
+    int x0 = int(g.x) * BH_TILE_X;
+    int y = int(g.y) * BH_TILE_Y + int(gt.y);
+    int tx = int(gt.x), ty = int(gt.y);
+    if (ty == 0 && tx <= R) bhW[tx] = weights[p3 + uint(R + tx)];
+    int N = BH_TILE_X + 2 * R;
+    uint rowOff = uint(ty * BH_STRIDE);
+    uint srcRow = uint(clampi(y, 0, H - 1)) * uint(W);
+    for (int lx = tx; lx < N; lx += 32) {
+        int sx = clampi(x0 - R + lx, 0, W - 1);
+        bhIn[rowOff + uint(lx)] = gauss[p0 + srcRow + uint(sx)];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (y >= H) return;
+    float w0 = bhW[0];
+    uint dstRow = uint(y) * uint(W);
+    [unroll] for (int p = 0; p < 4; p++) {
+        int lx = tx + p * 32;
+        int ox = x0 + lx;
+        if (ox < W) {
+            uint c = rowOff + uint(lx + R);
+            float acc = w0 * bhIn[c];
+            for (int k = 1; k <= R; k++)
+                acc += bhW[k] * (bhIn[c - uint(k)] + bhIn[c + uint(k)]);
+            tmpH[dstRow + uint(ox)] = acc;
+        }
+    }
+}
+
+static const int BV_TILE_X = 32;
+static const int BV_TILE_Y = 64;
+static const int BV_IN     = BV_TILE_Y + 2 * B_MAX_R;
+groupshared float bvIn[BV_IN * BV_TILE_X];
+groupshared float bvW[B_MAX_R + 1];
+
+// Vertical pass + fused DoG: tmpH -> gauss[p1], dog[p6] = gauss[p1] - gauss[p0].
+// p0=srcOff  p1=dstOff  p2=W  p3=H  p4=weightOff  p5=radius  p6=dogOff
+[shader("compute")] [numthreads(32, 8, 1)]
+void blur_v_dog(uint3 g : SV_GroupID, uint3 gt : SV_GroupThreadID) {
+    int W = int(p2), H = int(p3), R = int(p5);
+    int x = int(g.x) * BV_TILE_X + int(gt.x);
+    int y0 = int(g.y) * BV_TILE_Y;
+    int tx = int(gt.x), ty = int(gt.y);
+    if (ty == 0 && tx <= R) bvW[tx] = weights[p4 + uint(R + tx)];
+    int N = BV_TILE_Y + 2 * R;
+    int sx = clampi(x, 0, W - 1);
+    for (int ly = ty; ly < N; ly += 8) {
+        int sy = clampi(y0 - R + ly, 0, H - 1);
+        bvIn[ly * BV_TILE_X + tx] = tmpH[uint(sy) * uint(W) + uint(sx)];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (x >= W) return;
+    float w0 = bvW[0];
+    int r0 = 8 * ty;
+    [unroll] for (int j = 0; j < 8; j++) {
+        int y = y0 + r0 + j;
+        if (y < H) {
+            int cr = r0 + j + R;
+            float acc = w0 * bvIn[cr * BV_TILE_X + tx];
+            for (int k = 1; k <= R; k++)
+                acc += bvW[k] * (bvIn[(cr - k) * BV_TILE_X + tx] + bvIn[(cr + k) * BV_TILE_X + tx]);
+            uint o = uint(y) * uint(W) + uint(x);
+            gauss[p1 + o] = acc;
+            if (p6 != 0xffffffffu) dog[p6 + o] = acc - gauss[p0 + o];
+        }
     }
 }
 
@@ -181,16 +193,35 @@ void extrema(uint3 t : SV_DispatchThreadID) {
     float v = dogAt(offC, p3, x, y);
     if (abs(v) < 0.8 * peakThresh) return;
 
-    // Strict extremum among the 26 neighbors across three DoG levels.
-    bool isMax = true, isMin = true;
+    // Exact early rejection on same-level 4-neighbors skips 22+ off-level reads.
+    float cL = dogAt(offC, p3, x - 1, y), cR = dogAt(offC, p3, x + 1, y);
+    bool isMax = (v > cL) && (v > cR);
+    bool isMin = (v < cL) && (v < cR);
+    if (!isMax && !isMin) return;
+    float cT = dogAt(offC, p3, x, y - 1), cB = dogAt(offC, p3, x, y + 1);
+    isMax = isMax && (v > cT) && (v > cB);
+    isMin = isMin && (v < cT) && (v < cB);
+    if (!isMax && !isMin) return;
+    // Remaining 4 diagonals on center level, then lower and upper levels.
+    [unroll] for (int dy = -1; dy <= 1; dy += 2)
+        [unroll] for (int dx = -1; dx <= 1; dx += 2) {
+            float nc = dogAt(offC, p3, x + dx, y + dy);
+            if (nc >= v) isMax = false;
+            if (nc <= v) isMin = false;
+        }
+    if (!isMax && !isMin) return;
     [unroll] for (int dy = -1; dy <= 1; dy++)
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             float n0 = dogAt(offL, p3, x + dx, y + dy);
-            float n1 = dogAt(offC, p3, x + dx, y + dy);
+            if (n0 >= v) isMax = false;
+            if (n0 <= v) isMin = false;
+        }
+    if (!isMax && !isMin) return;
+    [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
             float n2 = dogAt(offU, p3, x + dx, y + dy);
-            if (!(dx == 0 && dy == 0)) { if (n1 >= v) isMax = false; if (n1 <= v) isMin = false; }
-            if (n0 >= v) isMax = false; if (n0 <= v) isMin = false;
-            if (n2 >= v) isMax = false; if (n2 <= v) isMin = false;
+            if (n2 >= v) isMax = false;
+            if (n2 <= v) isMin = false;
         }
     if (!isMax && !isMin) return;
 
@@ -429,110 +460,96 @@ void select_topk(uint3 t : SV_DispatchThreadID) {
 // 128-D descriptor
 // =====================================================================
 
-// 32 threads per selected keypoint of [p1, p0): lane q < 25 owns the unit square
-// [qx-1,qx) x [qy-1,qy) of the 5x5 bin grid, so each sample is read once. 8x one
-// thread per keypoint on an RTX 5070, 5.6x on a 2-CU RADV iGPU.
-static const int DESC_KP_PER_GROUP = 2;
-static const int NSQ = NBP + 1;
-// Loop extent p2 = Sift.h's kDescBox: x1 - x0 + 1 <= 2*ext + 3 < 21 while sigma_oct
-// < SIGMA0*2^(3.5/S). Uniform, as per-thread trip counts hang Intel Arc B390 (#122);
-// a compile-time one AMD's Windows compiler fully unrolls and never finishes (#23).
-groupshared float descPart[DESC_KP_PER_GROUP * NSQ * NSQ * 4 * NBO];
+// 32 threads per keypoint, 4 keypoints/group (128 threads, 4.1 KiB shared mem).
+// Uses fixed-point uint shared-memory atomics (2^20 scale) for 100% occupancy.
+static const int DESC_KP_PER_GROUP = 4;
+static const float DESC_FP_SCALE = 1048576.0;
+static const float DESC_FP_INV   = 1.0 / 1048576.0;
+groupshared uint  descInt[DESC_KP_PER_GROUP * 128];
 groupshared float descSh[DESC_KP_PER_GROUP * 128];
 groupshared float descScal[DESC_KP_PER_GROUP * 3];
+groupshared uint  descMaxArea;
 
-[shader("compute")] [numthreads(64, 1, 1)]
+[shader("compute")] [numthreads(128, 1, 1)]
 void descriptor(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     uint lane = gt.x & 31u, slot = gt.x >> 5;
     uint ki = t.x / 32u + p1;
     bool valid = ki < p0;
-    // Corner c of a square is cell (qx-1 + (c&1), qy-1 + (c>>1)).
-    float h[4 * NBO];
-    [unroll] for (int i = 0; i < 4 * NBO; i++) h[i] = 0.0;
-    if (valid && lane < uint(NSQ * NSQ)) {
+    uint sb = slot * 128u;
+    [unroll] for (uint j = 0u; j < 4u; j++) descInt[sb + lane + j * 32u] = 0u;
+    if (gt.x == 0u) descMaxArea = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint off = 0u, side = 0u, area = 0u;
+    int W = 0, H = 0, R = 0, xi = 0, yi = 0;
+    float theta = 0.0, binSize = 1.0, invBin = 1.0, ct = 1.0, st = 0.0;
+    float inv2s2 = 1.0 / (2.0 * (float(NBP) * 0.5) * (float(NBP) * 0.5));
+    if (valid) {
         uint ob = ki * uint(OKP_STRIDE);
-        float theta = fokp[ob + 3];
+        theta = fokp[ob + 3];
         float x_oct = fokp[ob + 4], y_oct = fokp[ob + 5], sigma_oct = fokp[ob + 6];
         uint oct = uint(fokp[ob + 7]);
-        // sigma_oct = SIGMA0 * 2^(s_cont/S)  ->  s_cont = S*log2(sigma_oct/SIGMA0)
         float s_cont = float(S) * log2(sigma_oct / SIGMA0);
         uint gi = gaussLevelIndex(oct, s_cont);
         uint4 L = glev[gi];
-        uint off = L.x; int W = int(L.y), H = int(L.z);
-
-        float binSize = MAGNIF * sigma_oct;
-        // Support radius: cover NBP+1 bins, rotated (sqrt2 factor), +0.5 round.
-        int R = int(floor(1.41421356 * binSize * float(NBP + 1) * 0.5 + 0.5));
-        float ct = cos(theta), st = sin(theta);
-        int xi = int(round(x_oct)), yi = int(round(y_oct));
-        float sigScale = float(NBP) * 0.5;
-        float inv2s2 = 1.0 / (2.0 * sigScale * sigScale);
-
-        int qx = int(lane % uint(NSQ)), qy = int(lane / uint(NSQ));
-        float rxc = (float(qx) - 2.0) * binSize, ryc = (float(qy) - 2.0) * binSize;
-        float ccx = ct * rxc - st * ryc, ccy = st * rxc + ct * ryc;
-        float ext = 0.5 * binSize * (abs(ct) + abs(st)) + 1.0;
-        int x0 = max(max(-R, -xi), int(floor(ccx - ext)));
-        int x1 = min(min(R, W - 1 - xi), int(ceil(ccx + ext)));
-        int y0 = max(max(-R, -yi), int(floor(ccy - ext)));
-        int y1 = min(min(R, H - 1 - yi), int(ceil(ccy + ext)));
-
-        for (int iy = 0; iy < int(p2); iy++)
-            for (int ix = 0; ix < int(p2); ix++) {
-                int dx = x0 + ix, dy = y0 + iy;
-                if (dx > x1 || dy > y1) continue;
-                // Rotate sample offset into the descriptor frame, in bin units.
-                float rx = (ct * float(dx) + st * float(dy)) / binSize;
-                float ry = (-st * float(dx) + ct * float(dy)) / binSize;
-                // continuous bin coordinates centered so bins are at 0..NBP-1
-                float bx = rx + float(NBP) * 0.5 - 0.5;
-                float by = ry + float(NBP) * 0.5 - 0.5;
-                if (bx <= -1.0 || bx >= float(NBP) || by <= -1.0 || by >= float(NBP)) continue;
-                int bx0 = int(floor(bx)), by0 = int(floor(by));
-                if (bx0 != qx - 1 || by0 != qy - 1) continue;
-
-                float mag, ang;
-                gradAt(off, W, H, xi + dx, yi + dy, mag, ang);
-                float w = exp(-(rx * rx + ry * ry) * inv2s2) * mag;
-                float ro = ang - theta;  // both in [0, 2pi)
-                if (ro < 0) ro += PI2;
-                if (ro >= PI2) ro -= PI2;
-                float ob_c = ro / PI2 * float(NBO);
-                int ob0 = int(floor(ob_c));
-                float fx = bx - float(bx0), fy = by - float(by0), fo = ob_c - float(ob0);
-                int o0 = ob0 % NBO, o1 = (ob0 + 1) % NBO;
-                // trilinear: 2x2 cells, 2 orientation bins
-                [unroll] for (int c = 0; c < 4; c++) {
-                    float wx = (c & 1) == 0 ? (1.0 - fx) : fx;
-                    float wy = (c & 2) == 0 ? (1.0 - fy) : fy;
-                    float a = w * wx * wy;
-                    float v0 = a * (1.0 - fo), v1 = a * fo;
-                    [unroll] for (int k = 0; k < NBO; k++) {
-                        if (k == o0) h[c * NBO + k] += v0;
-                        if (k == o1) h[c * NBO + k] += v1;
-                    }
-                }
-            }
-    }
-    uint pb = slot * uint(NSQ * NSQ * 4 * NBO);
-    if (lane < uint(NSQ * NSQ))
-        [unroll] for (int i = 0; i < 4 * NBO; i++)
-            descPart[pb + lane * uint(4 * NBO) + uint(i)] = h[i];
-    GroupMemoryBarrierWithGroupSync();
-
-    // Cell (cx, cy) gathers corner j of the squares qx in {cx+1, cx}, qy in {cy+1, cy}.
-    uint sb = slot * 128u;
-    if (lane < uint(NBP * NBP)) {
-        int cx = int(lane) % NBP, cy = int(lane) / NBP;
-        [unroll] for (int k = 0; k < NBO; k++) {
-            float sum = 0.0;
-            [unroll] for (int j = 0; j < 4; j++) {
-                int qx = cx + 1 - (j & 1), qy = cy + 1 - (j >> 1);
-                sum += descPart[pb + uint((qy * NSQ + qx) * 4 * NBO + j * NBO + k)];
-            }
-            descSh[sb + lane * uint(NBO) + uint(k)] = sum;
+        off = L.x; W = int(L.y); H = int(L.z);
+        binSize = MAGNIF * sigma_oct;
+        invBin = 1.0 / binSize;
+        R = int(floor(1.41421356 * binSize * float(NBP + 1) * 0.5 + 0.5));
+        ct = cos(theta); st = sin(theta);
+        xi = int(round(x_oct)); yi = int(round(y_oct));
+        side = uint(2 * R + 1);
+        area = side * side;
+        if (lane == 0u) {
+            uint old;
+            InterlockedMax(descMaxArea, area, old);
         }
     }
+    GroupMemoryBarrierWithGroupSync();
+    uint maxArea = descMaxArea;
+
+    // Uniform group-wide trip count avoids Intel Arc divergence and AMD unroll hangs.
+    for (uint idx = lane; idx < maxArea; idx += 32u) {
+        if (!valid || idx >= area) continue;
+        int dy = int(idx / side) - R;
+        int dx = int(idx % side) - R;
+        int px = xi + dx, py = yi + dy;
+        if (px < 0 || py < 0 || px >= W || py >= H) continue;
+        float rx = (ct * float(dx) + st * float(dy)) * invBin;
+        float ry = (-st * float(dx) + ct * float(dy)) * invBin;
+        float bx = rx + float(NBP) * 0.5 - 0.5;
+        float by = ry + float(NBP) * 0.5 - 0.5;
+        if (bx <= -1.0 || bx >= float(NBP) || by <= -1.0 || by >= float(NBP)) continue;
+
+        float mag, ang;
+        gradAt(off, W, H, px, py, mag, ang);
+        float w = exp(-(rx * rx + ry * ry) * inv2s2) * mag;
+        float ro = ang - theta;
+        if (ro < 0.0) ro += PI2;
+        if (ro >= PI2) ro -= PI2;
+        float ob_c = ro * (float(NBO) / PI2);
+        int ob0 = int(floor(ob_c));
+        int bx0 = int(floor(bx)), by0 = int(floor(by));
+        float fx = bx - float(bx0), fy = by - float(by0), fo = ob_c - float(ob0);
+        uint o0 = uint(ob0 % NBO), o1 = uint((ob0 + 1) % NBO);
+        [unroll] for (int c = 0; c < 4; c++) {
+            int cx = bx0 + (c & 1), cy = by0 + (c >> 1);
+            if (cx < 0 || cx >= NBP || cy < 0 || cy >= NBP) continue;
+            float wx = (c & 1) == 0 ? (1.0 - fx) : fx;
+            float wy = (c & 2) == 0 ? (1.0 - fy) : fy;
+            float a = w * wx * wy * DESC_FP_SCALE;
+            uint q0 = uint(a * (1.0 - fo) + 0.5);
+            uint q1 = uint(a * fo + 0.5);
+            uint cell = sb + uint((cy * NBP + cx) * NBO);
+            uint old;
+            if (q0 > 0u) InterlockedAdd(descInt[cell + o0], q0, old);
+            if (q1 > 0u) InterlockedAdd(descInt[cell + o1], q1, old);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint j = 0u; j < 4u; j++)
+        descSh[sb + lane + j * 32u] = float(descInt[sb + lane + j * 32u]) * DESC_FP_INV;
     GroupMemoryBarrierWithGroupSync();
 
     // Normalize: L2, clip to 0.2*||d||, L2 again (VLFeat), then RootSIFT

@@ -25,6 +25,26 @@ bool metal_gemm(const Tensor&, const Tensor&, const Tensor&, const Tensor&, cons
                 float, int64_t, float) {
     return false;
 }
+bool metal_conv2d(const Tensor&, const Tensor&, const Tensor&, int, int, const ConvOpts&) {
+    return false;
+}
+bool metal_conv2d_depthwise(const Tensor&, const Tensor&, const Tensor&, int, int,
+                            const ConvOpts&) {
+    return false;
+}
+bool metal_dw_pw_chain(const Tensor&, const Tensor&, const DepthwisePointwiseBlock*, int) {
+    return false;
+}
+bool metal_transformer_block(const Tensor&, const Tensor&, const TransformerBlockParams&) {
+    return false;
+}
+bool metal_residual_conv2d(const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+                           const Tensor&, const Tensor&, const Tensor&) {
+    return false;
+}
+bool metal_resize_bilinear(const Tensor&, const Tensor&, bool) {
+    return false;
+}
 
 namespace vk {
 namespace metal {

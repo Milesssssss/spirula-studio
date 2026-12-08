@@ -163,6 +163,14 @@ add_library(ss_sfm STATIC
 )
 target_include_directories(ss_sfm PUBLIC ${SS_SRC})
 target_link_libraries(ss_sfm PUBLIC ss_vulkan Threads::Threads ss_i18n)
+if(APPLE)
+    # Compiled as Objective-C++ via extension; avoids global enable_language(OBJCXX).
+    target_sources(ss_sfm PRIVATE ${SS_SFM_SRC}/feature/MetalMatcher.mm)
+    set_source_files_properties(${SS_SFM_SRC}/feature/MetalMatcher.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_definitions(ss_sfm PUBLIC SS_HAVE_SFM_METAL=1 SS_HAVE_ACCELERATE=1)
+    target_link_libraries(ss_sfm PUBLIC "-framework Metal" "-framework Foundation" "-framework Accelerate")
+endif()
 
 # The learned frontend (src/aliked/) is optional: it sits on the inference
 # layer, which is SS_BUILD_SAM. Without it `--features aliked-*` is a

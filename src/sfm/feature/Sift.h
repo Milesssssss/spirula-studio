@@ -54,11 +54,15 @@ public:
     static constexpr int KP_STRIDE = 6;
     static constexpr int OKP_STRIDE = 8;
     static constexpr int kNumBins = 2048;  // log2(scale) histogram for top-K
-    // Every radius planPyramid() derives, each a case of blur_dog in sift.slang.
+    // Every radius planPyramid() derives; bounded by B_MAX_R in sift.slang.
     static constexpr int kBlurRadii[] = {5, 7, 8, 10, 13};
-    static constexpr uint32_t kBlurTile = 32;
+    static constexpr uint32_t kBlurHTileX = 128;
+    static constexpr uint32_t kBlurHTileY = 8;
+    static constexpr uint32_t kBlurVTileX = 32;
+    static constexpr uint32_t kBlurVTileY = 64;
     static constexpr uint32_t kDescThreads = 32;  // per keypoint
-    static constexpr uint32_t kDescBox = 20;      // sift.slang's descriptor loop extent
+    static constexpr uint32_t kDescGroup = 128;   // 4 keypoints per workgroup
+    static constexpr uint32_t kDescBox = 20;      // kept for push-constant layout
 
     explicit SiftExtractor(const SiftOptions& opt) : opt_(opt) {
         opt_.spatial_grid = experimentInt("SFM_SIFT_GRID", opt_.spatial_grid, 16);
@@ -77,19 +81,36 @@ public:
     FeatureSet extract(const GrayImage& img, const GrayImage* next = nullptr) {
         if (img.width < 4 || img.height < 4)
             throw std::runtime_error("image too small for SIFT");
+        auto stamp = [] { return std::chrono::steady_clock::now(); };
+        auto msSince = [](auto t0) {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0).count();
+        };
+        const auto t_start = stamp();
+        double t_pyr = 0, t_ext = 0, t_ori = 0, t_sel = 0, t_desc = 0, t_rb = 0;
         if (queued_ != std::make_pair(img.width, img.height)) {
             if (queued_.first) throw std::logic_error("SIFT: not the image queued last call");
             planPyramid(img.width, img.height);
             ensureAllocated();
             uploadTables();
+            const auto t0 = stamp();
             runPyramid(img, false);
+            t_pyr = msSince(t0);
         }
         queued_ = {0, 0};
+        auto t0 = stamp();
         uint32_t nkp = runExtrema();
+        t_ext = msSince(t0);
+        t0 = stamp();
         uint32_t nokp = runOrient(nkp);
+        t_ori = msSince(t0);
+        t0 = stamp();
         uint32_t nsel = runSelect(nokp);
+        t_sel = msSince(t0);
         const bool ahead = next && next->width >= 4 && next->height >= 4;
+        t0 = stamp();
         runDescriptor(nsel, ahead);
+        t_desc = msSince(t0);
         if (ahead) {
             planPyramid(next->width, next->height);
             if (!allocated()) ctx_.waitPending();  // rebinding the set in use is illegal
@@ -98,8 +119,14 @@ public:
             runPyramid(*next, true);
             queued_ = {next->width, next->height};
         }
+        t0 = stamp();
         FeatureSet fs = readback(img.width, img.height, nsel);
-        if (opt_.profile) ctx_.printProfile();
+        t_rb = msSince(t0);
+        if (opt_.profile) {
+            ctx_.printProfile();
+            std::printf("[sift-stage] total=%.2f ms (pyr=%.2f ext=%.2f ori=%.2f sel=%.2f desc=%.2f rb=%.2f) nkp=%u nokp=%u nsel=%u\n",
+                        msSince(t_start), t_pyr, t_ext, t_ori, t_sel, t_desc, t_rb, nkp, nokp, nsel);
+        }
         return fs;
     }
 
@@ -142,7 +169,7 @@ private:
             int r = std::max(1, (int)std::ceil(4.0 * dsigma));
             if (std::find(std::begin(kBlurRadii), std::end(kBlurRadii), r) == std::end(kBlurRadii))
                 throw std::logic_error("SIFT blur radius " + std::to_string(r) +
-                                       " has no case in blur_dog (sift.slang)");
+                                       " exceeds B_MAX_R in sift.slang");
             stepOff_.push_back((uint32_t)weights_.size());
             stepRad_.push_back((uint32_t)r);
             double sum = 0;
@@ -230,7 +257,7 @@ private:
     }
 
     static std::vector<std::string> kEntries() {
-        return {"upsample", "blur_dog",   "downsample",  "extrema",
+        return {"upsample", "blur_h",    "blur_v_dog",  "downsample", "extrema",
                 "orient",   "scale_hist", "select_topk", "descriptor"};
     }
 
@@ -293,11 +320,12 @@ private:
         for (int o = 0; o < octaves_; o++) {
             const Level& g0 = gL(o, 0);
             if (o == 0) {
-                // upsample original -> tmp, then blur to SIGMA0 into gauss(0,0)
+                // upsample original -> gauss(0,1) scratch, then blur to SIGMA0 into gauss(0,0)
+                const Level& scratch = gL(0, 1);
                 img2d(cb, "upsample", g0.w, g0.h,
-                      pk(0, (uint32_t)(W0_ / 2), (uint32_t)(H0_ / 2), g0.w, g0.h));
+                      pk(scratch.off, (uint32_t)(W0_ / 2), (uint32_t)(H0_ / 2), g0.w, g0.h));
                 ctx_.barrier(cb);
-                blur(cb, 0, g0.off, g0.w, g0.h, 0, kNoDog, true);
+                blur(cb, scratch.off, g0.off, g0.w, g0.h, 0, kNoDog);
             } else {
                 const Level& prevTop = gL(o - 1, S);
                 img2d(cb, "downsample", g0.w, g0.h,
@@ -308,7 +336,7 @@ private:
             for (int s = 1; s < GAUSS_PER_OCT; s++) {
                 const Level& a = gL(o, s - 1);
                 const Level& b = gL(o, s);
-                blur(cb, a.off, b.off, b.w, b.h, s, dL(o, s - 1).off, false);
+                blur(cb, a.off, b.off, b.w, b.h, s, dL(o, s - 1).off);
             }
         }
         submitTimed(cb, pyramidBudget_, pyramidWork_, async);
@@ -316,14 +344,15 @@ private:
 
     static constexpr uint32_t kNoDog = 0xffffffffu;
 
-    // src and dst must not overlap: tiles read their halo from src while
-    // neighbouring tiles write dst.
+    // Separable 2-pass blur: blur_h (gauss[src] -> tmpH) + blur_v_dog (tmpH -> gauss[dst], dog).
     void blur(VkCommandBuffer& cb, uint32_t srcOff, uint32_t dstOff, uint32_t w, uint32_t h,
-              int step, uint32_t dogOff, bool srcIsTmp) {
+              int step, uint32_t dogOff) {
         uint32_t woff = stepOff_[step], r = stepRad_[step];
-        ctx_.dispatch(cb, "blur_dog", grid(w, kBlurTile),
-                      pk(srcOff, dstOff, w, h, woff, r, dogOff, srcIsTmp ? 1u : 0u),
-                      grid(h, kBlurTile));
+        ctx_.dispatch(cb, "blur_h", grid(w, kBlurHTileX), pk(srcOff, w, h, woff, r),
+                      grid(h, kBlurHTileY));
+        ctx_.barrier(cb);
+        ctx_.dispatch(cb, "blur_v_dog", grid(w, kBlurVTileX),
+                      pk(srcOff, dstOff, w, h, woff, r, dogOff), grid(h, kBlurVTileY));
         ctx_.barrier(cb);
         pyramidWork_ += 2.0 * w * h * (2 * r + 1);
         if (pyramidWork_ >= pyramidBudget_.limit()) {
@@ -463,7 +492,8 @@ private:
         for (uint32_t k0 = 0; k0 < nsel;) {
             const uint32_t n = (uint32_t)std::min<int64_t>(nsel - k0, descBudget_.chunk(1024, nsel));
             VkCommandBuffer cb = ctx_.begin();
-            ctx_.dispatch(cb, "descriptor", grid(n * kDescThreads, 64), pk(k0 + n, k0, kDescBox));
+            ctx_.dispatch(cb, "descriptor", grid(n * kDescThreads, kDescGroup),
+                          pk(k0 + n, k0, kDescBox));
             k0 += n;
             if (k0 >= nsel && fusedReadback(nsel)) {
                 ctx_.barrier(cb);

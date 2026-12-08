@@ -103,9 +103,9 @@ inline void refineLambda(double& l1, double& l2, double& l3, double a12, double 
 
 }  // namespace p3pdetail
 
-inline std::vector<Pose> p3p(std::array<Vec3, 3> x, std::array<Vec3, 3> X) {
+inline SmallVec<Pose, 4> p3pFast(std::array<Vec3, 3> x, std::array<Vec3, 3> X) {
     using namespace p3pdetail;
-    std::vector<Pose> out;
+    SmallVec<Pose, 4> out;
 
     Vec3 X01 = X[0] - X[1], X02 = X[0] - X[2], X12 = X[1] - X[2];
     double a01 = X01.dot(X01), a02 = X02.dot(X02), a12 = X12.dot(X12);
@@ -205,6 +205,11 @@ inline std::vector<Pose> p3p(std::array<Vec3, 3> x, std::array<Vec3, 3> X) {
         if (!out.empty() && G) break;
     }
     return out;
+}
+
+inline std::vector<Pose> p3p(std::array<Vec3, 3> x, std::array<Vec3, 3> X) {
+    auto res = p3pFast(x, X);
+    return std::vector<Pose>(res.begin(), res.end());
 }
 
 }  // namespace sfm

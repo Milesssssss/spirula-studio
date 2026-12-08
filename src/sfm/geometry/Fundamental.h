@@ -18,6 +18,25 @@
 
 namespace sfm {
 
+// Stack Hartley normalization for small fixed samples (zero heap allocs).
+template <int N>
+inline Mat3 hartleyNormalizeFixed(const std::vector<Vec2>& pts, const int* idx, Vec2 out[N]) {
+    double cx = 0, cy = 0;
+    for (int k = 0; k < N; k++) { cx += pts[idx[k]].x; cy += pts[idx[k]].y; }
+    cx *= (1.0 / N);
+    cy *= (1.0 / N);
+    double meanDist = 0;
+    for (int k = 0; k < N; k++) {
+        const double dx = pts[idx[k]].x - cx, dy = pts[idx[k]].y - cy;
+        meanDist += std::sqrt(dx * dx + dy * dy);
+    }
+    meanDist *= (1.0 / N);
+    double scale = meanDist > 1e-12 ? std::sqrt(2.0) / meanDist : 1.0;
+    for (int k = 0; k < N; k++)
+        out[k] = {scale * (pts[idx[k]].x - cx), scale * (pts[idx[k]].y - cy)};
+    return {scale, 0, -scale * cx, 0, scale, -scale * cy, 0, 0, 1};
+}
+
 // Hartley normalization: centroid to origin, mean distance sqrt(2). Returns T
 // and the transformed points (indexed by `idx`).
 inline Mat3 hartleyNormalize(const std::vector<Vec2>& pts, const std::vector<int>& idx,
@@ -61,37 +80,70 @@ inline Mat3 enforceRank2(const Mat3& F) {
 inline std::vector<Mat3> estimateFundamental8(const std::vector<Vec2>& p1,
                                               const std::vector<Vec2>& p2,
                                               const std::vector<int>& idx) {
-    if (idx.size() < 8) return {};
-    std::vector<Vec2> a, b;
-    Mat3 T1 = hartleyNormalize(p1, idx, a);
-    Mat3 T2 = hartleyNormalize(p2, idx, b);
-    std::vector<double> A = epipolarMatrix(a, b);
-    auto nv = nullVectors9(A, (int)idx.size(), 1);
-    if (nv.empty()) return {};
+    const size_t n = idx.size();
+    if (n < 8) return {};
+    double cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+    for (int i : idx) { cx1 += p1[i].x; cy1 += p1[i].y; cx2 += p2[i].x; cy2 += p2[i].y; }
+    const double inv_n = 1.0 / (double)n;
+    cx1 *= inv_n; cy1 *= inv_n; cx2 *= inv_n; cy2 *= inv_n;
+    double d1 = 0, d2 = 0;
+    for (int i : idx) {
+        const double dx1 = p1[i].x - cx1, dy1 = p1[i].y - cy1;
+        const double dx2 = p2[i].x - cx2, dy2 = p2[i].y - cy2;
+        d1 += std::sqrt(dx1 * dx1 + dy1 * dy1);
+        d2 += std::sqrt(dx2 * dx2 + dy2 * dy2);
+    }
+    const double s1 = d1 * inv_n > 1e-12 ? std::sqrt(2.0) / (d1 * inv_n) : 1.0;
+    const double s2 = d2 * inv_n > 1e-12 ? std::sqrt(2.0) / (d2 * inv_n) : 1.0;
+    const Mat3 T1 = {s1, 0, -s1 * cx1, 0, s1, -s1 * cy1, 0, 0, 1};
+    const Mat3 T2 = {s2, 0, -s2 * cx2, 0, s2, -s2 * cy2, 0, 0, 1};
+    double nv[9];
+    if (n == 8) {
+        double A[8][9];
+        for (int k = 0; k < 8; k++) {
+            const int i = idx[k];
+            const double x1 = s1 * (p1[i].x - cx1), y1 = s1 * (p1[i].y - cy1);
+            const double x2 = s2 * (p2[i].x - cx2), y2 = s2 * (p2[i].y - cy2);
+            A[k][0] = x2 * x1; A[k][1] = x2 * y1; A[k][2] = x2;
+            A[k][3] = y2 * x1; A[k][4] = y2 * y1; A[k][5] = y2;
+            A[k][6] = x1;      A[k][7] = y1;      A[k][8] = 1.0;
+        }
+        if (nullSpaceGE9(A, 8, &nv, 1) < 1) return {};
+    } else {
+        double ata[81] = {};
+        for (int i : idx) {
+            const double x1 = s1 * (p1[i].x - cx1), y1 = s1 * (p1[i].y - cy1);
+            const double x2 = s2 * (p2[i].x - cx2), y2 = s2 * (p2[i].y - cy2);
+            const double r[9] = {x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, 1.0};
+            for (int a = 0; a < 9; a++)
+                for (int b = a; b < 9; b++) ata[a * 9 + b] += r[a] * r[b];
+        }
+        nullVectorAtA9(ata, nv);
+    }
     Mat3 Fn;
-    for (int i = 0; i < 9; i++) Fn[i] = nv[0][i];
+    for (int i = 0; i < 9; i++) Fn[i] = nv[i];
     Fn = enforceRank2(Fn);
     // denormalize: F = T2^T Fn T1
     Mat3 F = mul(mul(transpose(T2), Fn), T1);
     return {F};
 }
 
-// Real roots of a cubic c3 x^3 + c2 x^2 + c1 x + c0 (returns 1..3 roots).
-inline std::vector<double> solveCubicReal(double c3, double c2, double c1, double c0) {
-    std::vector<double> roots;
+// Real roots of a cubic c3 x^3 + c2 x^2 + c1 x + c0 into roots[0..2].
+inline int solveCubicRealArr(double c3, double c2, double c1, double c0, double roots[3]) {
+    int count = 0;
     if (std::fabs(c3) < 1e-14) {  // quadratic
         double a = c2, b = c1, c = c0;
         if (std::fabs(a) < 1e-14) {
-            if (std::fabs(b) > 1e-14) roots.push_back(-c / b);
-            return roots;
+            if (std::fabs(b) > 1e-14) roots[count++] = -c / b;
+            return count;
         }
         double disc = b * b - 4 * a * c;
         if (disc >= 0) {
             double sq = std::sqrt(disc);
-            roots.push_back((-b + sq) / (2 * a));
-            roots.push_back((-b - sq) / (2 * a));
+            roots[count++] = (-b + sq) / (2 * a);
+            roots[count++] = (-b - sq) / (2 * a);
         }
-        return roots;
+        return count;
     }
     // normalize to x^3 + a x^2 + b x + c
     double a = c2 / c3, b = c1 / c3, c = c0 / c3;
@@ -101,52 +153,70 @@ inline std::vector<double> solveCubicReal(double c3, double c2, double c1, doubl
     if (r * r < q3) {
         double theta = std::acos(std::max(-1.0, std::min(1.0, r / std::sqrt(q3))));
         double m = -2 * std::sqrt(q);
-        roots.push_back(m * std::cos(theta / 3) - a / 3);
-        roots.push_back(m * std::cos((theta + 2 * M_PI) / 3) - a / 3);
-        roots.push_back(m * std::cos((theta - 2 * M_PI) / 3) - a / 3);
+        roots[count++] = m * std::cos(theta / 3) - a / 3;
+        roots[count++] = m * std::cos((theta + 2 * M_PI) / 3) - a / 3;
+        roots[count++] = m * std::cos((theta - 2 * M_PI) / 3) - a / 3;
     } else {
         double e = std::cbrt(std::fabs(r) + std::sqrt(r * r - q3));
         if (r > 0) e = -e;
         double f = (std::fabs(e) < 1e-300) ? 0.0 : q / e;
-        roots.push_back((e + f) - a / 3);
+        roots[count++] = (e + f) - a / 3;
     }
-    return roots;
+    return count;
+}
+
+// Real roots of a cubic c3 x^3 + c2 x^2 + c1 x + c0 (returns 1..3 roots).
+inline std::vector<double> solveCubicReal(double c3, double c2, double c1, double c0) {
+    double r[3];
+    int n = solveCubicRealArr(c3, c2, c1, c0, r);
+    return std::vector<double>(r, r + n);
+}
+
+inline SmallVec<Mat3, 3> estimateFundamental7Fast(const std::vector<Vec2>& p1,
+                                                  const std::vector<Vec2>& p2,
+                                                  const std::vector<int>& idx) {
+    SmallVec<Mat3, 3> out;
+    if (idx.size() != 7) return out;
+    Vec2 a[7], b[7];
+    Mat3 T1 = hartleyNormalizeFixed<7>(p1, idx.data(), a);
+    Mat3 T2 = hartleyNormalizeFixed<7>(p2, idx.data(), b);
+    double A[7][9];
+    for (int i = 0; i < 7; i++) {
+        double x1 = a[i].x, y1 = a[i].y, x2 = b[i].x, y2 = b[i].y;
+        A[i][0] = x2 * x1; A[i][1] = x2 * y1; A[i][2] = x2;
+        A[i][3] = y2 * x1; A[i][4] = y2 * y1; A[i][5] = y2;
+        A[i][6] = x1;      A[i][7] = y1;      A[i][8] = 1.0;
+    }
+    double nv[2][9];
+    if (nullSpaceGE9(A, 7, nv, 2) < 2) return out;
+    Mat3 F1, F2, Fm;
+    for (int i = 0; i < 9; i++) { F1[i] = nv[0][i]; F2[i] = nv[1][i]; }
+    const double d0 = det3(F2), d1 = det3(F1);
+    for (int i = 0; i < 9; i++) Fm[i] = 2.0 * F1[i] - F2[i];
+    const double d2 = det3(Fm);
+    for (int i = 0; i < 9; i++) Fm[i] = 2.0 * F2[i] - F1[i];
+    const double dm1 = det3(Fm);
+    double c0 = d0;
+    double c3 = (d2 - 3 * d1 + 3 * d0 - dm1) / 6.0;
+    double c2 = (d1 + dm1 - 2 * d0) / 2.0;
+    double c1 = d1 - d0 - c2 - c3;
+    double roots[3];
+    int nr = solveCubicRealArr(c3, c2, c1, c0, roots);
+    const Mat3 T2t = transpose(T2);
+    for (int k = 0; k < nr; k++) {
+        double al = roots[k];
+        Mat3 Fn;
+        for (int i = 0; i < 9; i++) Fn[i] = al * F1[i] + (1.0 - al) * F2[i];
+        out.push_back(mul(mul(T2t, Fn), T1));
+    }
+    return out;
 }
 
 inline std::vector<Mat3> estimateFundamental7(const std::vector<Vec2>& p1,
                                               const std::vector<Vec2>& p2,
                                               const std::vector<int>& idx) {
-    if (idx.size() != 7) return {};
-    std::vector<Vec2> a, b;
-    Mat3 T1 = hartleyNormalize(p1, idx, a);
-    Mat3 T2 = hartleyNormalize(p2, idx, b);
-    std::vector<double> A = epipolarMatrix(a, b);
-    auto nv = nullVectors9(A, 7, 2);
-    if (nv.size() < 2) return {};
-    Mat3 F1, F2;
-    for (int i = 0; i < 9; i++) { F1[i] = nv[0][i]; F2[i] = nv[1][i]; }
-
-    // det(alpha F1 + (1-alpha) F2) = 0, cubic in alpha. Sample det at 4 alphas
-    // and fit the cubic (robust and simple).
-    auto detAt = [&](double al) {
-        Mat3 F;
-        for (int i = 0; i < 9; i++) F[i] = al * F1[i] + (1 - al) * F2[i];
-        return det3(F);
-    };
-    double d0 = detAt(0.0), d1 = detAt(1.0), d2 = detAt(2.0), dm1 = detAt(-1.0);
-    // fit p(a)=c3 a^3 + c2 a^2 + c1 a + c0 through (0,d0),(1,d1),(2,d2),(-1,dm1)
-    double c0 = d0;
-    double c3 = (d2 - 3 * d1 + 3 * d0 - dm1) / 6.0;
-    double c2 = (d1 + dm1 - 2 * d0) / 2.0;
-    double c1 = d1 - d0 - c2 - c3;
-    std::vector<Mat3> out;
-    for (double al : solveCubicReal(c3, c2, c1, c0)) {
-        Mat3 Fn;
-        for (int i = 0; i < 9; i++) Fn[i] = al * F1[i] + (1 - al) * F2[i];
-        Mat3 F = mul(mul(transpose(T2), Fn), T1);
-        out.push_back(F);
-    }
-    return out;
+    auto res = estimateFundamental7Fast(p1, p2, idx);
+    return std::vector<Mat3>(res.begin(), res.end());
 }
 
 // ---- the same algebra on unit bearings (D45) ----------------------------
@@ -186,45 +256,79 @@ inline std::vector<double> epipolarMatrix3(const std::vector<Vec3>& a, const std
 inline std::vector<Mat3> estimateEpipolar8Bearing(const std::vector<Vec3>& b1,
                                                   const std::vector<Vec3>& b2,
                                                   const std::vector<int>& idx) {
-    if (idx.size() < 8) return {};
-    std::vector<Vec3> a(idx.size()), b(idx.size());
-    for (size_t k = 0; k < idx.size(); k++) { a[k] = b1[idx[k]]; b[k] = b2[idx[k]]; }
-    std::vector<double> A = epipolarMatrix3(a, b);
-    auto nv = nullVectors9(A, (int)idx.size(), 1);
-    if (nv.empty()) return {};
+    const size_t n = idx.size();
+    if (n < 8) return {};
+    double nv[9];
+    if (n == 8) {
+        double A[8][9];
+        for (int k = 0; k < 8; k++) {
+            const Vec3& p = b1[idx[k]];
+            const Vec3& q = b2[idx[k]];
+            A[k][0] = q.x * p.x; A[k][1] = q.x * p.y; A[k][2] = q.x * p.z;
+            A[k][3] = q.y * p.x; A[k][4] = q.y * p.y; A[k][5] = q.y * p.z;
+            A[k][6] = q.z * p.x; A[k][7] = q.z * p.y; A[k][8] = q.z * p.z;
+        }
+        if (nullSpaceGE9(A, 8, &nv, 1) < 1) return {};
+    } else {
+        double ata[81] = {};
+        for (int i : idx) {
+            const Vec3& p = b1[i];
+            const Vec3& q = b2[i];
+            const double r[9] = {q.x * p.x, q.x * p.y, q.x * p.z,
+                                 q.y * p.x, q.y * p.y, q.y * p.z,
+                                 q.z * p.x, q.z * p.y, q.z * p.z};
+            for (int a = 0; a < 9; a++)
+                for (int b = a; b < 9; b++) ata[a * 9 + b] += r[a] * r[b];
+        }
+        nullVectorAtA9(ata, nv);
+    }
     Mat3 E;
-    for (int i = 0; i < 9; i++) E[i] = nv[0][i];
+    for (int i = 0; i < 9; i++) E[i] = nv[i];
     return {enforceRank2(E)};
+}
+
+inline SmallVec<Mat3, 3> estimateEpipolar7BearingFast(const std::vector<Vec3>& b1,
+                                                      const std::vector<Vec3>& b2,
+                                                      const std::vector<int>& idx) {
+    SmallVec<Mat3, 3> out;
+    if (idx.size() != 7) return out;
+    double A[7][9];
+    for (int k = 0; k < 7; k++) {
+        const Vec3& p = b1[idx[k]];
+        const Vec3& q = b2[idx[k]];
+        A[k][0] = q.x * p.x; A[k][1] = q.x * p.y; A[k][2] = q.x * p.z;
+        A[k][3] = q.y * p.x; A[k][4] = q.y * p.y; A[k][5] = q.y * p.z;
+        A[k][6] = q.z * p.x; A[k][7] = q.z * p.y; A[k][8] = q.z * p.z;
+    }
+    double nv[2][9];
+    if (nullSpaceGE9(A, 7, nv, 2) < 2) return out;
+    Mat3 E1, E2, Em;
+    for (int i = 0; i < 9; i++) { E1[i] = nv[0][i]; E2[i] = nv[1][i]; }
+    const double d0 = det3(E2), d1 = det3(E1);
+    for (int i = 0; i < 9; i++) Em[i] = 2.0 * E1[i] - E2[i];
+    const double d2 = det3(Em);
+    for (int i = 0; i < 9; i++) Em[i] = 2.0 * E2[i] - E1[i];
+    const double dm1 = det3(Em);
+    double c0 = d0;
+    double c3 = (d2 - 3 * d1 + 3 * d0 - dm1) / 6.0;
+    double c2 = (d1 + dm1 - 2 * d0) / 2.0;
+    double c1 = d1 - d0 - c2 - c3;
+    double roots[3];
+    int nr = solveCubicRealArr(c3, c2, c1, c0, roots);
+    for (int k = 0; k < nr; k++) {
+        double al = roots[k];
+        Mat3 E;
+        for (int i = 0; i < 9; i++) E[i] = al * E1[i] + (1.0 - al) * E2[i];
+        out.push_back(E);
+    }
+    return out;
 }
 
 inline std::vector<Mat3> estimateEpipolar7Bearing(const std::vector<Vec3>& b1,
                                                   const std::vector<Vec3>& b2,
                                                   const std::vector<int>& idx) {
-    if (idx.size() != 7) return {};
-    std::vector<Vec3> a(7), b(7);
-    for (int k = 0; k < 7; k++) { a[k] = b1[idx[k]]; b[k] = b2[idx[k]]; }
-    std::vector<double> A = epipolarMatrix3(a, b);
-    auto nv = nullVectors9(A, 7, 2);
-    if (nv.size() < 2) return {};
-    Mat3 E1, E2;
-    for (int i = 0; i < 9; i++) { E1[i] = nv[0][i]; E2[i] = nv[1][i]; }
-    auto detAt = [&](double al) {
-        Mat3 E;
-        for (int i = 0; i < 9; i++) E[i] = al * E1[i] + (1 - al) * E2[i];
-        return det3(E);
-    };
-    double d0 = detAt(0.0), d1 = detAt(1.0), d2 = detAt(2.0), dm1 = detAt(-1.0);
-    double c0 = d0;
-    double c3 = (d2 - 3 * d1 + 3 * d0 - dm1) / 6.0;
-    double c2 = (d1 + dm1 - 2 * d0) / 2.0;
-    double c1 = d1 - d0 - c2 - c3;
-    std::vector<Mat3> out;
-    for (double al : solveCubicReal(c3, c2, c1, c0)) {
-        Mat3 E;
-        for (int i = 0; i < 9; i++) E[i] = al * E1[i] + (1 - al) * E2[i];
-        out.push_back(E);
-    }
-    return out;
+    auto res = estimateEpipolar7BearingFast(b1, b2, idx);
+    return std::vector<Mat3>(res.begin(), res.end());
 }
 
 // Nearest essential matrix: singular values (1,1,0). Valid to apply once the

@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -232,6 +235,170 @@ bool lmRefine(int n, const Resid& resid, int NP, Pose& pose, double& s0, int max
     return true;
 }
 
+// Permuted SoA 2D-3D correspondences for SIMD pre-screen + exact float64 MSAC.
+struct PnPSoA {
+    std::vector<int> perm;
+    std::vector<float> ux, uy, uz, bx, by, bz, bu, bv;
+    std::vector<uint8_t> is_fwd;
+    std::vector<Vec3> X, b;
+    Vec3 mean{};
+    double scale = 1.0;
+    bool all_fwd = true;
+
+    PnPSoA(const std::vector<Vec3>& pts, const std::vector<Vec3>& rays, unsigned seed) {
+        const int n = (int)pts.size();
+        perm.resize(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        std::mt19937 rng(seed ^ 0x9e3779b9u);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int i = 0; i < n; i++) mean = mean + pts[i];
+        if (n > 0) mean = mean * (1.0 / n);
+        double max_c = 1.0;
+        for (int i = 0; i < n; i++) {
+            max_c = std::max(max_c, std::fabs(pts[i].x - mean.x));
+            max_c = std::max(max_c, std::fabs(pts[i].y - mean.y));
+            max_c = std::max(max_c, std::fabs(pts[i].z - mean.z));
+        }
+        scale = 1.0 / max_c;
+        ux.resize(n); uy.resize(n); uz.resize(n);
+        bx.resize(n); by.resize(n); bz.resize(n);
+        bu.resize(n); bv.resize(n); is_fwd.resize(n);
+        X.resize(n); b.resize(n);
+        for (int k = 0; k < n; k++) {
+            const int i = perm[k];
+            X[k] = pts[i]; b[k] = rays[i];
+            ux[k] = (float)((pts[i].x - mean.x) * scale);
+            uy[k] = (float)((pts[i].y - mean.y) * scale);
+            uz[k] = (float)((pts[i].z - mean.z) * scale);
+            bx[k] = (float)rays[i].x; by[k] = (float)rays[i].y; bz[k] = (float)rays[i].z;
+            const bool fwd = rays[i].z > 0.1;
+            is_fwd[k] = fwd ? 1 : 0;
+            if (fwd) {
+                bu[k] = (float)(rays[i].x / rays[i].z);
+                bv[k] = (float)(rays[i].y / rays[i].z);
+            } else {
+                all_fwd = false;
+                bu[k] = bv[k] = 0.0f;
+            }
+        }
+    }
+
+    int origIndex(int k) const { return perm[k]; }
+    void unpermuteMask(const std::vector<char>& pm, std::vector<char>& out) const {
+        out.assign(perm.size(), 0);
+        for (size_t k = 0; k < pm.size(); k++) out[perm[k]] = pm[k];
+    }
+};
+
+struct PnPBlockResidual {
+    const PnPSoA& soa;
+    mutable float r[9]{};
+    mutable float tx = 0, ty = 0, tz = 0;
+    mutable float thr2_l = 0, one_minus_thr2 = 0;
+    mutable bool use_f32 = false;
+
+    bool prepareBlock(const Pose& p, double thr2) const {
+        for (double v : p.R) if (!std::isfinite(v)) return false;
+        if (!std::isfinite(p.t.x) || !std::isfinite(p.t.y) || !std::isfinite(p.t.z)) return false;
+        const Vec3 ts = (mul(p.R, soa.mean) + p.t) * soa.scale;
+        const double max_t = std::max({1.0, std::fabs(ts.x), std::fabs(ts.y), std::fabs(ts.z)});
+        const double inv = 1.0 / max_t;
+        for (int i = 0; i < 9; i++) r[i] = (float)(p.R[i] * inv);
+        tx = (float)(ts.x * inv);
+        ty = (float)(ts.y * inv);
+        tz = (float)(ts.z * inv);
+        use_f32 = std::isfinite(thr2) && thr2 < 1e12;
+        thr2_l = (float)(thr2 * 1.02) + 1e-9f;
+        one_minus_thr2 = std::max(0.0f, (float)(1.0 - thr2 * 1.02) - 1e-5f);
+        return true;
+    }
+
+    int scoreBlock(const Pose& p, int b, int e, double thr2, char* mask, double& score) const {
+        const int len = e - b;
+        uint8_t cand[32];
+        int ncand = 0;
+        if (use_f32) {
+            const float r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4],
+                        r5 = r[5], r6 = r[6], r7 = r[7], r8 = r[8];
+            const float lx = tx, ly = ty, lz = tz, tl = thr2_l;
+            const float* xp = soa.ux.data() + b;
+            const float* yp = soa.uy.data() + b;
+            const float* zp = soa.uz.data() + b;
+            if (soa.all_fwd) {
+                const float* bup = soa.bu.data() + b;
+                const float* bvp = soa.bv.data() + b;
+                for (int k = 0; k < len; k++) {
+                    const float x = xp[k], y = yp[k], z = zp[k];
+                    const float px = r0 * x + r1 * y + r2 * z + lx;
+                    const float py = r3 * x + r4 * y + r5 * z + ly;
+                    const float pz = r6 * x + r7 * y + r8 * z + lz;
+                    const float dx = px - bup[k] * pz;
+                    const float dy = py - bvp[k] * pz;
+                    const uint8_t hit =
+                        (pz > -1e-5f && dx * dx + dy * dy <= tl * pz * pz + 1e-8f) ? 1 : 0;
+                    cand[k] = hit;
+                    ncand += hit;
+                }
+            } else {
+                const float omt = one_minus_thr2;
+                const float* bup = soa.bu.data() + b;
+                const float* bvp = soa.bv.data() + b;
+                const float* bxp = soa.bx.data() + b;
+                const float* byp = soa.by.data() + b;
+                const float* bzp = soa.bz.data() + b;
+                const uint8_t* fp = soa.is_fwd.data() + b;
+                for (int k = 0; k < len; k++) {
+                    const float x = xp[k], y = yp[k], z = zp[k];
+                    const float px = r0 * x + r1 * y + r2 * z + lx;
+                    const float py = r3 * x + r4 * y + r5 * z + ly;
+                    const float pz = r6 * x + r7 * y + r8 * z + lz;
+                    uint8_t hit;
+                    if (fp[k]) {
+                        const float dx = px - bup[k] * pz;
+                        const float dy = py - bvp[k] * pz;
+                        hit = (pz > -1e-5f && dx * dx + dy * dy <= tl * pz * pz + 1e-8f) ? 1 : 0;
+                    } else {
+                        const float dp = px * bxp[k] + py * byp[k] + pz * bzp[k];
+                        const float p2 = px * px + py * py + pz * pz;
+                        hit = (dp > -1e-5f && omt * p2 <= dp * dp + 1e-7f) ? 1 : 0;
+                    }
+                    cand[k] = hit;
+                    ncand += hit;
+                }
+            }
+            if (ncand == 0) {
+                std::memset(mask + b, 0, (size_t)len);
+                score += (double)len * thr2;
+                return 0;
+            }
+        }
+        int cnt = 0;
+        for (int k = 0; k < len; k++) {
+            const int i = b + k;
+            if (use_f32 && !cand[k]) {
+                mask[i] = 0;
+                score += thr2;
+                continue;
+            }
+            const double r2 = pnpResidualSq(p, soa.X[i], soa.b[i]);
+            if (r2 < thr2) {
+                mask[i] = 1;
+                cnt++;
+                score += r2;
+            } else {
+                mask[i] = 0;
+                score += thr2;
+            }
+        }
+        return cnt;
+    }
+
+    int origIndex(int k) const { return soa.origIndex(k); }
+    void unpermuteMask(const std::vector<char>& pm, std::vector<char>& out) const {
+        soa.unpermuteMask(pm, out);
+    }
+};
+
 }  // namespace pose_detail
 
 // LM refinement of a pose over the masked correspondences, on the residual
@@ -305,15 +472,17 @@ inline PnPResult ransacPnP(const std::vector<Vec3>& X, const std::vector<Vec3>& 
     auto fit = [&](const std::vector<int>& s) {
         std::array<Vec3, 3> br, Xs;
         for (int k = 0; k < 3; k++) { br[k] = b[s[k]]; Xs[k] = X[s[k]]; }
-        return p3p(br, Xs);
+        return p3pFast(br, Xs);
     };
     auto refit = [&](const std::vector<int>& s) { return epnp(X, b, s); };
-    auto res = [&](const Pose& p, int i) { return pnpResidualSq(p, X[i], b[i]); };
+    pose_detail::PnPSoA soa(X, b, seed);
+    pose_detail::PnPBlockResidual res{soa};
     RansacOptions ro;
     ro.max_error = max_error_px / focal;  // residual is in normalized units
     ro.seed = seed;
     ro.min_num_trials = std::min(100, max_trials);
     ro.max_num_trials = max_trials;
+    ro.sprt_min_eps = 0.06;
     RansacReport<Pose> rep = loransac<Pose>(n, 3, fit, refit, res, ro);
     out.pose = rep.model;
     out.inlier_mask = rep.inlier_mask;

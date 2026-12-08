@@ -1,61 +1,13 @@
 // Brute-force descriptor matching (src/sfm/README.md, matching stage).
 //
-// Descriptors are 128 uint8 = 32 uint words, packed little-endian exactly as
-// the SIFT descriptor kernel wrote them, and descriptors for many images live
-// in one buffer (`desc`) uploaded once per block; a dispatch addresses its two
-// images by descriptor index, so an exhaustive pass re-reads them from VRAM
-// instead of re-uploading per pair (D22).
-//
-// Distances come from the expansion
-//     ||q - t||^2 = ||q||^2 + ||t||^2 - 2*(q.t)
-// so the inner loop is a pure dot product and uses the hardware packed uint8x4
-// dot product (`dot4add_u8packed` -> OpUDot/PackedVectorFormat4x8Bit, i.e.
-// DP4A) -- 32 instructions per descriptor pair instead of 128 lanes of
-// shift/mask/sub/mul/add. `descriptor_norms` precomputes ||d||^2 once per
-// descriptor, which is why it is worth a buffer: recomputing ||t||^2 inside the
-// loop would undo the saving (D21).
-//
-// This is exact, not an approximation. Every term is a non-negative integer
-// below 128*255^2 = 8323200 < 2^23, the signed combination fits int32 with room
-// to spare, and the result is bit-identical to the naive sum of squared
-// differences -- so matches, and every reconstruction downstream, are unchanged.
-//
-// ---- one pass, both directions (D23) ----
-//
-// The matcher needs nearest neighbours in both directions: A->B for the ratio
-// test, B->A for the cross-check. Those are row and column reductions of the
-// *same* distance matrix, so computing them as two dispatches did the whole
-// matrix twice. `match_pair` computes it once:
-//
-//   rows (A side)    -- best + second best + index, per thread, in registers.
-//   columns (B side) -- best index only, via a groupshared InterlockedMin over
-//                       the workgroup's queries, then `reduce_cols` across
-//                       workgroups.
-//
-// Columns only need the argmin because the host reads exactly one field of the
-// B-side result, `bestIdx`, for the mutual-nearest test; the ratio test is
-// applied to the A side alone. THAT IS A REAL COUPLING: if a B-side ratio test
-// is ever added, the column pass has to start carrying second-best too.
-//
-// The column packing is (d2 << 6) | localQuery: d2 < 2^23 and the workgroup
-// holds 64 queries, so 29 bits, and a smaller packed value means a smaller d2
-// or -- on a tie -- a lower query index, which is the tie-break the two-pass
-// version had. Reduction order across workgroups is fixed, so the result does
-// not depend on scheduling.
-//
-// Trains are staged through groupshared in tiles. Without that, every query
-// thread streams the entire train descriptor set from L2 (8 KiB * nTrain per
-// workgroup); with it, each tile is read once per workgroup and reused by all
-// 64 queries. Measured: the kernel was L2-bandwidth-bound, not ALU-bound, once
-// DP4A landed.
+// Exact squared Euclidean distance via ||q - t||^2 = ||q||^2 + ||t||^2 - 2*(q.t).
+// Both paths are bit-exact for uint8 descriptors up to 256-D:
+//   - DP4A path: 2D K-tiled register-blocked dot4add_u8packed.
+//   - NO_DOT4 path: unpack uint8 -> float4 once per shared tile, then 2D
+//     register-blocked float4 FMA (max dot = 256*255^2 = 16,646,400 < 2^24,
+//     so IEEE-754 fp32 accumulation is bit-identical to exact int32).
+// Both paths eliminate groupshared InterlockedMin via an atomic-free reduction.
 
-// dot4add_u8packed lowers to OpUDot with PackedVectorFormat4x8Bit. Where the
-// device has no such instruction the shader is built again with -DNO_DOT4, the
-// same arithmetic spelled out -- identical integer result, and `match_nodot`.
-// The chooser is integerDotProduct4x8BitPackedUnsignedAccelerated, not whether
-// the extension is present: MoltenVK advertises it on Apple silicon and expands
-// it worse than the spelling below (114 vs 43 ms for one 8192x8192 pair on an
-// M2). Everything below calls udot4add, never the intrinsic.
 #ifdef NO_DOT4
 uint udot4add(uint a, uint b, uint acc) {
     [unroll] for (uint s = 0; s < 32u; s += 8u)
@@ -66,39 +18,32 @@ uint udot4add(uint a, uint b, uint acc) {
 uint udot4add(uint a, uint b, uint acc) { return dot4add_u8packed(a, b, acc); }
 #endif
 
-// 32 uint words = 128 uint8 (SIFT, ALIKED). DESC_WORDS=64 is a second build for
-// DeDoDe-G's 256; the tile halves so sTrain stays 8 KiB, and the header's
-// d2 < 2^23 becomes 2^24, still inside what the column packing leaves it.
 #ifndef DESC_WORDS
 #define DESC_WORDS 32
 #endif
 
 static const int DW = DESC_WORDS;
-static const uint TQ = 64;   // queries per workgroup for match_pair (see the
-                             // column packing: 6 bits of local query index)
-static const uint TQR = 256; // ... and for match_rows, which has no column side
-                             // (BruteForceMatcher::kRowThreads must agree)
-static const uint TT = (DESC_WORDS >= 64) ? 32 : 64;  // trains per shared tile
+static const uint TQ = 64;   // queries per workgroup for match_pair (6-bit col pack)
+static const uint TQR = 64;  // queries per workgroup for match_rows (16x16 x 4x4 tile)
+static const uint BN = 64;   // trains per tile (16 threads x 4 trains each)
 
 [[vk::push_constant]] cbuffer PC {
     uint dQ;       // first descriptor index of image A
     uint nQuery;   // features in A
     uint dT;       // first descriptor index of image B
     uint nTrain;   // features in B
-    uint _f0, _f1, _f2, _f3;  // Push's float slots, unused here
+    uint _f0, _f1, _f2, _f3;
     uint outA;     // uint4 index where A-side results start
     uint outB;     // uint4 index where B-side results start
     uint numWG;    // workgroups the match dispatch used (for reduce_cols)
-    uint colBase;  // this pair's colPartial region; pairs in flight do not share one
+    uint colBase;  // this pair's colPartial region
 };
 
-[[vk::binding(0)]] StructuredBuffer<uint>    desc;   // all resident descriptors
-[[vk::binding(1)]] RWStructuredBuffer<uint>  norm;   // ||d||^2 per descriptor
-[[vk::binding(2)]] RWStructuredBuffer<uint4> result; // (bestIdx, bestD2, secondD2, 0)
-[[vk::binding(3)]] RWStructuredBuffer<uint>  colPartial;  // numWG * nTrain packed candidates per pair in flight
+[[vk::binding(0)]] StructuredBuffer<uint>    desc;
+[[vk::binding(1)]] RWStructuredBuffer<uint>  norm;
+[[vk::binding(2)]] RWStructuredBuffer<uint4> result;
+[[vk::binding(3)]] RWStructuredBuffer<uint>  colPartial;
 
-// ||d||^2 for a run of descriptors, once per upload. u0 = first descriptor
-// index, u1 = how many.
 [shader("compute")] [numthreads(64, 1, 1)]
 void descriptor_norms(uint3 tid : SV_DispatchThreadID) {
     uint d = tid.x;
@@ -113,90 +58,215 @@ void descriptor_norms(uint3 tid : SV_DispatchThreadID) {
     norm[idx] = s;
 }
 
-groupshared uint sTrain[TT * uint(DW)];  // 8 KiB at either width
-groupshared uint sCol[TT];               // packed (d2 << 6) | localQuery
+#ifdef NO_DOT4
+// 4 float4s per tile step (= 16 dims = 4 uint words). Total shmem: 8 KiB.
+static const uint BK = 4;
+groupshared float4 sAf[TQ][BK];
+groupshared float4 sBf[BN][BK];
+#else
+// 8 uint words per tile step (= 32 dims), padded +1 to avoid bank conflicts.
+static const uint BK = 8;
+groupshared uint sA[TQ][BK + 1];
+groupshared uint sB[BN][BK + 1];
+#endif
 
-// Each train tile is read from VRAM once per *workgroup*, so a pair's train
-// traffic is ceil(nQuery / TQ) * nTrain -- widening the workgroup divides it.
-// match_pair cannot: its column packing gives the local query index 6 bits.
-// match_rows has no column side, so it runs 256 wide and reads a scoring
-// pair's train descriptors twice instead of eight times, which is what pair
-// selection (half a million tiny pairs, every one streaming a full train set)
-// is actually limited by. The row reduction is per query and scans trains in
-// increasing index order either way, so the result is bit-identical.
+groupshared int sNormA[TQ];
+groupshared int sNormB[BN];
+// Atomic-free column reduction scratch (64 cols x 16 row-threads = 4 KiB).
+groupshared uint sColRed[BN][16];
+// Final row top-2 merge scratch (64 rows x 16 col-threads).
+groupshared uint sRowB1[TQ][16];
+groupshared uint sRowB2[TQ][16];
+groupshared uint sRowIdx[TQ][16];
 
-// Row reduction shared by both match entry points; WITH_COLS also feeds the
-// column candidates for the cross-check. match_rows shares no writable state
-// between pairs, so a scoring batch needs no inter-pair barriers at all.
-void matchImpl<let WITH_COLS : bool, let NQ : uint>(uint3 gid, uint3 lid) {
-    const uint lq = lid.x;
-    const uint q = gid.x * NQ + lq;
-    const bool active = q < nQuery;
+float4 unpackU8x4(uint w) {
+    return float4(float(w & 0xffu), float((w >> 8) & 0xffu),
+                  float((w >> 16) & 0xffu), float((w >> 24) & 0xffu));
+}
 
-    uint qd[DW];
-    [unroll] for (int k = 0; k < DW; k++) qd[k] = 0;  // threads past nQuery never read these
-    int nq = 0;
-    if (active) {
-        uint qbase = (dQ + q) * uint(DW);
-        [unroll] for (int k = 0; k < DW; k++) qd[k] = desc[qbase + uint(k)];
-        nq = int(norm[dQ + q]);
+void matchImpl<let WITH_COLS : bool>(uint3 gid, uint3 lid) {
+    const uint tx = lid.x;           // [0, 16): owns 4 trains per tile
+    const uint ty = lid.y;           // [0, 16): owns 4 queries
+    const uint tid = ty * 16u + tx;  // [0, 256)
+    const uint q0 = gid.x * TQ;
+
+    if (tid < TQ) {
+        uint qi = q0 + tid;
+        sNormA[tid] = (qi < nQuery) ? int(norm[dQ + qi]) : 0;
     }
 
-    uint best = 0xffffffffu, second = 0xffffffffu, bestIdx = 0xffffffffu;
+    uint best1[4], best2[4], bestIdx[4];
+    int nq[4];
+    bool qOk[4];
+    [unroll] for (uint r = 0; r < 4; r++) {
+        best1[r] = 0xffffffffu;
+        best2[r] = 0xffffffffu;
+        bestIdx[r] = 0xffffffffu;
+        qOk[r] = (q0 + ty * 4u + r) < nQuery;
+        nq[r] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint r = 0; r < 4; r++) nq[r] = sNormA[ty * 4u + r];
 
-    for (uint t0 = 0; t0 < nTrain; t0 += TT) {
-        const uint cnt = min(TT, nTrain - t0);
+    for (uint t0 = 0; t0 < nTrain; t0 += BN) {
+        const uint cnt = min(BN, nTrain - t0);
+        if (tid < BN) {
+            uint ti = t0 + tid;
+            sNormB[tid] = (ti < nTrain) ? int(norm[dT + ti]) : 0;
+        }
 
-        GroupMemoryBarrierWithGroupSync();  // previous tile fully consumed
-        for (uint e = lid.x; e < cnt * uint(DW); e += NQ)
-            sTrain[e] = desc[(dT + t0 + e / uint(DW)) * uint(DW) + (e % uint(DW))];
-        if (WITH_COLS)
-            for (uint c = lid.x; c < cnt; c += NQ) sCol[c] = 0xffffffffu;
-        GroupMemoryBarrierWithGroupSync();  // tile visible to every thread
+#ifdef NO_DOT4
+        float acc[4][4];
+        [unroll] for (uint r = 0; r < 4; r++)
+            [unroll] for (uint c = 0; c < 4; c++) acc[r][c] = 0.0f;
 
-        for (uint c = 0; c < cnt; c++) {
-            uint packed = 0xffffffffu;  // inactive lanes contribute nothing
-            if (active) {
-                uint dot = 0;
-                [unroll] for (int k = 0; k < DW; k++)
-                    dot = udot4add(qd[k], sTrain[c * uint(DW) + uint(k)], dot);
-                uint d2 = uint(nq + int(norm[dT + t0 + c]) - 2 * int(dot));
-                uint j = t0 + c;
-                if (d2 < best) { second = best; best = d2; bestIdx = j; }
-                else if (d2 < second) { second = d2; }
-                packed = (d2 << 6) | lq;
+        for (uint k0 = 0; k0 < uint(DW); k0 += BK) {
+            // 256 threads load 64 x 4 = 256 words for A and B (1 word/thread each).
+            uint row = tid >> 2;
+            uint kw = tid & 3u;
+            uint qi = q0 + row;
+            uint wa = (qi < nQuery) ? desc[(dQ + qi) * uint(DW) + k0 + kw] : 0u;
+            sAf[row][kw] = unpackU8x4(wa);
+            uint ti = t0 + row;
+            uint wb = (ti < nTrain) ? desc[(dT + ti) * uint(DW) + k0 + kw] : 0u;
+            sBf[row][kw] = unpackU8x4(wb);
+            GroupMemoryBarrierWithGroupSync();
+
+            [unroll] for (uint k = 0; k < BK; k++) {
+                float4 a0 = sAf[ty * 4u + 0u][k];
+                float4 a1 = sAf[ty * 4u + 1u][k];
+                float4 a2 = sAf[ty * 4u + 2u][k];
+                float4 a3 = sAf[ty * 4u + 3u][k];
+                float4 b0 = sBf[tx * 4u + 0u][k];
+                float4 b1 = sBf[tx * 4u + 1u][k];
+                float4 b2 = sBf[tx * 4u + 2u][k];
+                float4 b3 = sBf[tx * 4u + 3u][k];
+                acc[0][0] += dot(a0, b0); acc[0][1] += dot(a0, b1);
+                acc[0][2] += dot(a0, b2); acc[0][3] += dot(a0, b3);
+                acc[1][0] += dot(a1, b0); acc[1][1] += dot(a1, b1);
+                acc[1][2] += dot(a1, b2); acc[1][3] += dot(a1, b3);
+                acc[2][0] += dot(a2, b0); acc[2][1] += dot(a2, b1);
+                acc[2][2] += dot(a2, b2); acc[2][3] += dot(a2, b3);
+                acc[3][0] += dot(a3, b0); acc[3][1] += dot(a3, b1);
+                acc[3][2] += dot(a3, b2); acc[3][3] += dot(a3, b3);
             }
-            // Straight to the shared atomic: pre-folding within the wave
-            // (WaveActiveMin + WaveIsFirstLane) measured slower, as the hardware
-            // resolves the conflict cheaper than the subgroup ops cost.
-            if (WITH_COLS && packed != 0xffffffffu) InterlockedMin(sCol[c], packed);
+            GroupMemoryBarrierWithGroupSync();
+        }
+#else
+        uint acc[4][4];
+        [unroll] for (uint r = 0; r < 4; r++)
+            [unroll] for (uint c = 0; c < 4; c++) acc[r][c] = 0u;
+
+        for (uint k0 = 0; k0 < uint(DW); k0 += BK) {
+            // 256 threads load 64 x 8 = 512 words for A and B (2 words/thread each).
+            [unroll] for (uint p = 0; p < 2u; p++) {
+                uint e = tid + p * 256u;
+                uint row = e >> 3;
+                uint kw = e & 7u;
+                uint qi = q0 + row;
+                sA[row][kw] = (qi < nQuery) ? desc[(dQ + qi) * uint(DW) + k0 + kw] : 0u;
+                uint ti = t0 + row;
+                sB[row][kw] = (ti < nTrain) ? desc[(dT + ti) * uint(DW) + k0 + kw] : 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            [unroll] for (uint k = 0; k < BK; k++) {
+                uint a0 = sA[ty * 4u + 0u][k];
+                uint a1 = sA[ty * 4u + 1u][k];
+                uint a2 = sA[ty * 4u + 2u][k];
+                uint a3 = sA[ty * 4u + 3u][k];
+                uint b0 = sB[tx * 4u + 0u][k];
+                uint b1 = sB[tx * 4u + 1u][k];
+                uint b2 = sB[tx * 4u + 2u][k];
+                uint b3 = sB[tx * 4u + 3u][k];
+                acc[0][0] = udot4add(a0, b0, acc[0][0]); acc[0][1] = udot4add(a0, b1, acc[0][1]);
+                acc[0][2] = udot4add(a0, b2, acc[0][2]); acc[0][3] = udot4add(a0, b3, acc[0][3]);
+                acc[1][0] = udot4add(a1, b0, acc[1][0]); acc[1][1] = udot4add(a1, b1, acc[1][1]);
+                acc[1][2] = udot4add(a1, b2, acc[1][2]); acc[1][3] = udot4add(a1, b3, acc[1][3]);
+                acc[2][0] = udot4add(a2, b0, acc[2][0]); acc[2][1] = udot4add(a2, b1, acc[2][1]);
+                acc[2][2] = udot4add(a2, b2, acc[2][2]); acc[2][3] = udot4add(a2, b3, acc[2][3]);
+                acc[3][0] = udot4add(a3, b0, acc[3][0]); acc[3][1] = udot4add(a3, b1, acc[3][1]);
+                acc[3][2] = udot4add(a3, b2, acc[3][2]); acc[3][3] = udot4add(a3, b3, acc[3][3]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+#endif
+
+        // Update per-thread row top-2 and per-thread column min (zero atomics).
+        uint colMin[4];
+        [unroll] for (uint c = 0; c < 4; c++) colMin[c] = 0xffffffffu;
+
+        [unroll] for (uint c = 0; c < 4; c++) {
+            uint lc = tx * 4u + c;
+            if (lc >= cnt) continue;
+            int nt = sNormB[lc];
+            uint j = t0 + lc;
+            [unroll] for (uint r = 0; r < 4; r++) {
+                if (!qOk[r]) continue;
+                int dot_i = int(acc[r][c]);
+                uint d2 = uint(nq[r] + nt - 2 * dot_i);
+                if (d2 < best1[r]) { best2[r] = best1[r]; best1[r] = d2; bestIdx[r] = j; }
+                else if (d2 < best2[r]) { best2[r] = d2; }
+                if (WITH_COLS) {
+                    uint packed = (d2 << 6) | (ty * 4u + r);
+                    colMin[c] = min(colMin[c], packed);
+                }
+            }
         }
 
         if (WITH_COLS) {
-            GroupMemoryBarrierWithGroupSync();  // sCol complete before it is flushed
-            for (uint c = lid.x; c < cnt; c += NQ)
-                colPartial[colBase + gid.x * nTrain + t0 + c] = sCol[c];
+            [unroll] for (uint c = 0; c < 4; c++) sColRed[tx * 4u + c][ty] = colMin[c];
+            GroupMemoryBarrierWithGroupSync();
+            if (tid < cnt) {
+                uint bestCol = 0xffffffffu;
+                [unroll] for (uint y = 0; y < 16u; y++) bestCol = min(bestCol, sColRed[tid][y]);
+                colPartial[colBase + gid.x * nTrain + t0 + tid] = bestCol;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        } else {
+            // Keep sNormB live until every lane finishes this tile.
+            GroupMemoryBarrierWithGroupSync();
         }
     }
 
-    if (active) result[outA + q] = uint4(bestIdx, best, second, 0);
+    // Merge 16 column-partitioned row top-2 results once per workgroup.
+    [unroll] for (uint r = 0; r < 4; r++) {
+        uint lr = ty * 4u + r;
+        sRowB1[lr][tx] = best1[r];
+        sRowB2[lr][tx] = best2[r];
+        sRowIdx[lr][tx] = bestIdx[r];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid < TQ && (q0 + tid) < nQuery) {
+        uint b1 = 0xffffffffu, b2 = 0xffffffffu, bi = 0xffffffffu;
+        [unroll] for (uint x = 0; x < 16u; x++) {
+            uint d1 = sRowB1[tid][x];
+            uint i1 = sRowIdx[tid][x];
+            uint d2 = sRowB2[tid][x];
+            if (d1 < b1 || (d1 == b1 && i1 < bi)) {
+                b2 = min(b1, d2);
+                b1 = d1;
+                bi = i1;
+            } else if (d1 < b2) {
+                b2 = d1;
+            }
+        }
+        result[outA + q0 + tid] = uint4(bi, b1, b2, 0);
+    }
 }
 
-[shader("compute")] [numthreads(64, 1, 1)]
+[shader("compute")] [numthreads(16, 16, 1)]
 void match_pair(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
-    matchImpl<true, TQ>(gid, lid);
+    matchImpl<true>(gid, lid);
 }
 
-// Row side only: for callers that skip the cross-check (pair-selection
-// scoring). Writes nothing shared between pairs.
-[shader("compute")] [numthreads(256, 1, 1)]
+[shader("compute")] [numthreads(16, 16, 1)]
 void match_rows(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID) {
-    matchImpl<false, TQR>(gid, lid);
+    matchImpl<false>(gid, lid);
 }
 
-// Fold the per-workgroup column candidates into the B-side result. Only
-// bestIdx is consumed downstream (see the header note); secondD2 is written as
-// "no second" so a stray reader cannot silently pass a ratio test.
+// Fold the per-workgroup column candidates into the B-side result.
 [shader("compute")] [numthreads(64, 1, 1)]
 void reduce_cols(uint3 tid : SV_DispatchThreadID) {
     uint j = tid.x;
@@ -205,7 +275,7 @@ void reduce_cols(uint3 tid : SV_DispatchThreadID) {
     uint bestD2 = 0xffffffffu, bestIdx = 0xffffffffu;
     for (uint w = 0; w < numWG; w++) {
         uint packed = colPartial[colBase + w * nTrain + j];
-        if (packed == 0xffffffffu) continue;  // no query in that workgroup
+        if (packed == 0xffffffffu) continue;
         uint d2 = packed >> 6;
         uint gi = w * TQ + (packed & 63u);
         if (d2 < bestD2 || (d2 == bestD2 && gi < bestIdx)) { bestD2 = d2; bestIdx = gi; }

@@ -1,8 +1,10 @@
 #include "roma/model/Weights.h"
 
 #include "core/HardwareThreads.h"
+#include "nn/Ops.h"
 #include "nn/core/Error.h"
 #include "nn/core/Half.h"
+#include "nn/vk/Memory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -135,12 +137,53 @@ struct Prepared {
     uint64_t bytes() const { return data.size() * sizeof(float) + half.size() * sizeof(uint16_t); }
 };
 
-// One checkpoint tensor as staged, after any batch-normalization folding it feeds.
+std::string bn_for_conv(const std::string& name, bool& is_bias) {
+    is_bias = false;
+    std::string stem;
+    if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0)
+        stem = name.substr(0, name.size() - 7);
+    else if (name.size() > 5 && name.compare(name.size() - 5, 5, ".bias") == 0) {
+        stem = name.substr(0, name.size() - 5);
+        is_bias = true;
+    } else return {};
+    static constexpr const char kVgg[] = "refiner_features.layers.";
+    if (stem.compare(0, sizeof(kVgg) - 1, kVgg) == 0) {
+        const std::string idx = stem.substr(sizeof(kVgg) - 1);
+        for (int i : {0, 3, 7, 10, 14, 17, 20, 23})
+            if (idx == std::to_string(i)) return std::string(kVgg) + std::to_string(i + 1);
+        return {};
+    }
+    static constexpr const char kDw[] = ".conv_depthwise";
+    if (stem.size() > sizeof(kDw) - 1 &&
+        stem.compare(stem.size() - (sizeof(kDw) - 1), sizeof(kDw) - 1, kDw) == 0)
+        return stem.substr(0, stem.size() - (sizeof(kDw) - 1)) + ".norm";
+    return {};
+}
+
+bool is_folded_bn_tensor(const std::string& name) {
+    static constexpr const char kVgg[] = "refiner_features.layers.";
+    if (name.compare(0, sizeof(kVgg) - 1, kVgg) == 0) {
+        const size_t dot = name.find('.', sizeof(kVgg) - 1);
+        if (dot == std::string::npos) return false;
+        const std::string idx = name.substr(sizeof(kVgg) - 1, dot - (sizeof(kVgg) - 1));
+        for (int i : {1, 4, 8, 11, 15, 18, 21, 24})
+            if (idx == std::to_string(i)) return true;
+        return false;
+    }
+    return name.compare(0, 9, "refiners.") == 0 && name.find(".norm.") != std::string::npos;
+}
+
+// One checkpoint tensor as staged, with BN folded directly into preceding conv weights/biases.
 std::vector<Prepared> prepare(const nn::TorchCheckpoint& f, nn::TorchCheckpoint::Reader& reader, const std::string& path,
                               const std::string& name, bool mixed) {
     std::vector<Prepared> out;
     nn::OnnxTensor t = reader.read(name);
     for (float v : t.data) NN_CHECK(std::isfinite(v), "'%s': nonfinite weight '%s'", path.c_str(), name.c_str());
+    if (is_folded_bn_tensor(name)) {
+        if (name.size() >= 12 && name.compare(name.size() - 12, 12, ".running_var") == 0)
+            for (float v : t.data) NN_CHECK(v >= 0, "'%s': negative batch normalization variance", path.c_str());
+        return out;
+    }
     if (name.size() >= 12 && name.compare(name.size() - 12, 12, ".running_var") == 0) {
         const std::string p = name.substr(0, name.size() - 12);
         const auto mean = reader.read(p + ".running_mean").data;
@@ -154,6 +197,30 @@ std::vector<Prepared> prepare(const nn::TorchCheckpoint& f, nn::TorchCheckpoint:
         }
         out.push_back({p + ".scale", t.shape, std::move(scale), {}});
         out.push_back({p + ".shift", t.shape, std::move(shift), {}});
+    }
+    bool is_bias = false;
+    const std::string bn = bn_for_conv(name, is_bias);
+    if (!bn.empty()) {
+        const auto var = reader.read(bn + ".running_var").data;
+        const auto gamma = reader.read(bn + ".weight").data;
+        const size_t co = var.size();
+        if (is_bias) {
+            const auto mean = reader.read(bn + ".running_mean").data;
+            const auto beta = reader.read(bn + ".bias").data;
+            for (size_t c = 0; c < co; ++c) {
+                NN_CHECK(var[c] >= 0, "'%s': negative batch normalization variance", path.c_str());
+                const double s = (double)gamma[c] / std::sqrt((double)var[c] + 1e-5);
+                t.data[c] = (float)((double)t.data[c] * s + (double)beta[c] - (double)mean[c] * s);
+            }
+        } else {
+            const size_t fan = t.data.size() / co;
+            for (size_t c = 0; c < co; ++c) {
+                NN_CHECK(var[c] >= 0, "'%s': negative batch normalization variance", path.c_str());
+                const double s = (double)gamma[c] / std::sqrt((double)var[c] + 1e-5);
+                float* row = t.data.data() + c * fan;
+                for (size_t k = 0; k < fan; ++k) row[k] = (float)((double)row[k] * s);
+            }
+        }
     }
     if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".bias") == 0 && f.has(name + "_mask")) {
         const auto mask = reader.read(name + "_mask").data;
@@ -179,6 +246,92 @@ std::vector<Prepared> prepare(const nn::TorchCheckpoint& f, nn::TorchCheckpoint:
 }
 
 }  // namespace
+
+void Weights::release() {
+    for (const auto& [k, tbl] : tables_) nn::vk::device_free(tbl.ptr);
+    tables_.clear();
+    cached_bytes_ = 0;
+    store_.release();
+}
+
+nn::Tensor Weights::cachedTable(uint64_t key, const std::vector<int64_t>& shape,
+                                const std::function<std::vector<float>()>& build) const {
+    auto it = tables_.find(key);
+    if (it != tables_.end()) return it->second.tensor;
+    if (tables_.size() >= 12) {
+        for (const auto& [k, tbl] : tables_) nn::vk::device_free(tbl.ptr);
+        tables_.clear();
+        cached_bytes_ = 0;
+    }
+    const auto host = build();
+    const uint64_t bytes = (uint64_t)host.size() * sizeof(float);
+    const nn::vk::DevicePtr ptr = nn::vk::device_alloc(bytes, "roma grid table");
+    nn::Tensor t;
+    t.ptr = ptr;
+    t.dtype = nn::DType::F32;
+    t.ndim = (int)shape.size();
+    for (int i = 0; i < t.ndim; ++i) t.shape[i] = shape[(size_t)i];
+    nn::tensor_from_host(t, host.data(), (int64_t)host.size());
+    tables_.emplace(key, CachedTable{ptr, t, bytes});
+    cached_bytes_ += bytes;
+    return t;
+}
+
+nn::Tensor Weights::descriptorFreqs(int height, int width) const {
+    const int half = 2 * (int)descriptor_periods_.size();
+    const uint64_t key = (1ull << 60) | ((uint64_t)(uint32_t)height << 20) | (uint32_t)width;
+    return cachedTable(key, {(int64_t)height * width, half * 2}, [&] {
+        const int quarter = (int)descriptor_periods_.size();
+        std::vector<float> host((size_t)height * width * half * 2);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                for (int i = 0; i < half; ++i) {
+                    const float coord = i < quarter ? 2.0f * (y + 0.5f) / height - 1.0f : 2.0f * (x + 0.5f) / width - 1.0f;
+                    const float angle = 6.283185307179586f * coord / descriptor_periods_[(size_t)i % quarter];
+                    const size_t at = ((size_t)y * width + x) * half * 2 + i * 2;
+                    host[at] = std::cos(angle); host[at + 1] = std::sin(angle);
+                }
+        return host;
+    });
+}
+
+nn::Tensor Weights::matcherFreqs(int height, int width) const {
+    const int half = 2 * (int)matcher_periods_.size();
+    const uint64_t key = (2ull << 60) | ((uint64_t)(uint32_t)height << 20) | (uint32_t)width;
+    return cachedTable(key, {(int64_t)height * width, half * 2}, [&] {
+        const int quarter = (int)matcher_periods_.size();
+        std::vector<float> host((size_t)height * width * half * 2);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                for (int i = 0; i < half; ++i) {
+                    const float coord = i < quarter ? 2.0f * (y + 0.5f) / height - 1.0f : 2.0f * (x + 0.5f) / width - 1.0f;
+                    const float angle = 6.283185307179586f * coord / matcher_periods_[(size_t)i % quarter];
+                    const size_t at = ((size_t)y * width + x) * half * 2 + i * 2;
+                    host[at] = std::cos(angle); host[at + 1] = std::sin(angle);
+                }
+        return host;
+    });
+}
+
+nn::Tensor Weights::matcherBasis(int height, int width) const {
+    const int64_t n = (int64_t)height * width;
+    const uint64_t key = (3ull << 60) | ((uint64_t)(uint32_t)height << 20) | (uint32_t)width;
+    return cachedTable(key, {1024, n}, [&] {
+        std::vector<float> host((size_t)n * 1024);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const float gx = 2.0f * (x + 0.5f) / width - 1.0f;
+                const float gy = 2.0f * (y + 0.5f) / height - 1.0f;
+                const size_t token = (size_t)y * width + x;
+                for (int j = 0; j < 512; ++j) {
+                    const float v = matcher_scale_ * (matcher_omega_[j * 2] * gx + matcher_omega_[j * 2 + 1] * gy);
+                    host[(size_t)j * n + token] = std::sin(v);
+                    host[(size_t)(j + 512) * n + token] = std::cos(v);
+                }
+            }
+        return host;
+    });
+}
 
 void Weights::load(const std::string& path, bool mixed, const std::function<void(uint64_t, uint64_t)>& progress) {
     release();
@@ -257,8 +410,8 @@ void Weights::load(const std::string& path, bool mixed, const std::function<void
                 for (const auto& item : items) ahead -= item.bytes();
             }
             changed.notify_all();
-            staged += (items.back().data.size() + items.back().half.size()) * sizeof(float);
             for (auto& item : items) {
+                staged += item.bytes();
                 if (!item.half.empty()) store_.stage_f16(item.name, std::move(item.shape), std::move(item.half));
                 else store_.stage(item.name, std::move(item.shape), std::move(item.data), false);
             }
@@ -266,6 +419,7 @@ void Weights::load(const std::string& path, bool mixed, const std::function<void
         }
         store_.stage("input.std", {3}, {0.229f, 0.224f, 0.225f}, false);
         store_.stage("input.mean", {3}, {0.485f, 0.456f, 0.406f}, false);
+        store_.stage("high.conf_mask", {4}, {1.0f, 0.0f, 0.0f, 0.0f}, false);
         store_.upload("roma-weights");
         if (progress) progress(names.size(), names.size());
     } catch (...) { release(); throw; }

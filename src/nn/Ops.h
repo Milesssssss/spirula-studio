@@ -114,7 +114,7 @@ void set_metal_enabled(bool on);
 // What was asked for and what runs, e.g. "on (SS_NN_METAL=1)", "off: <why>".
 std::string metal_status();
 struct MetalCounts {
-    uint64_t attention = 0, gemm = 0;   // ops MPSGraph ran
+    uint64_t attention = 0, gemm = 0, conv = 0;   // ops MPSGraph ran
     uint64_t compiles = 0;              // MPSGraph executables built
     uint64_t evictions = 0;             // and dropped from the LRU
     uint64_t sections = 0;              // Vulkan -> Metal -> Vulkan hand-offs
@@ -136,6 +136,44 @@ private:
     bool prev_;
 };
 bool fp16_active();
+
+// One (depthwise conv + bias + act) -> (1x1 pointwise conv + bias + act) block.
+struct DepthwisePointwiseBlock {
+    Tensor dw_weight, dw_bias;   // [C, 1, kh, kw], [C]
+    Tensor pw_weight, pw_bias;   // [C, C, ...] asMatrix [C, C], [C]
+    int kh = 5, kw = 5, pad_y = 2, pad_x = 2;
+    Act dw_act = Act::Relu;
+    Act pw_act = Act::None;
+};
+
+// Standard Pre-LN Transformer block with optional split-half RoPE and LayerScale.
+struct TransformerBlockParams {
+    Tensor norm1_w, norm1_b;
+    Tensor qkv_w, qkv_b;
+    Tensor proj_w, proj_b;
+    Tensor ls1_gamma;
+    Tensor norm2_w, norm2_b;
+    Tensor fc1_w, fc1_b;
+    Tensor fc2_w, fc2_b;
+    Tensor ls2_gamma;
+    Tensor freqs;
+    int n_heads = 0;
+    int head_dim = 0;
+    int batch = 1;
+    int prefix_tokens = 0;
+    float eps = 1e-6f;
+    bool rope_split_half = true;
+    Act mlp_act = Act::GeluErf;
+};
+
+bool metal_dw_pw_chain(const Tensor& out, const Tensor& in,
+                       const DepthwisePointwiseBlock* blocks, int count);
+bool metal_transformer_block(const Tensor& out, const Tensor& in,
+                             const TransformerBlockParams& p);
+bool metal_residual_conv2d(const Tensor& out, const Tensor& in,
+                           const Tensor& w1, const Tensor& b1,
+                           const Tensor& w2, const Tensor& b2,
+                           const Tensor& add_to = {});
 
 // ================
 // Normalization

@@ -17,9 +17,23 @@
 #include <intrin.h>
 #endif
 
+#include "core/Env.h"
 #include "sfm/ba/CpuParallel.h"
 
 namespace bacpu {
+
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+namespace detail {
+int blasPotrfUpper(uint32_t m, double* a, uint32_t lda);
+void blasPotrsUpper(uint32_t n, double* a, double* b);
+void blasTrsmLowerRightT(uint32_t m, uint32_t n, const double* a, uint32_t lda,
+                         double* b, uint32_t ldb);
+void blasSyrkLowerSub(uint32_t n, uint32_t k, const double* a, uint32_t lda,
+                      double* c, uint32_t ldc);
+void blasGemmNtSub(uint32_t m, uint32_t n, uint32_t k, const double* a, uint32_t lda,
+                   const double* b, uint32_t ldb, double* c, uint32_t ldc);
+}  // namespace detail
+#endif
 
 class DenseSpd {
 public:
@@ -31,25 +45,39 @@ public:
         panel_.resize((size_t)n * kBlock);
         panelT_.resize((size_t)n * kBlock);
         diag_.resize((size_t)kBlock * kBlock);
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        sq_valid_ = false;
+#endif
     }
     void release() {
         a_ = std::vector<double>();
         panel_ = std::vector<double>();
         panelT_ = std::vector<double>();
         diag_ = std::vector<double>();
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        sq_ = std::vector<double>();
+        sq_valid_ = false;
+#endif
     }
 
     static uint64_t elems(uint32_t n) { return (uint64_t)n * (n + 1) / 2; }
     static uint64_t rowOff(uint32_t r) { return (uint64_t)r * (r + 1) / 2; }
     bool allocated() const { return !a_.empty(); }
     size_t bytes() const {
-        return (a_.capacity() + panel_.capacity() + panelT_.capacity() + diag_.capacity()) * 8;
+        size_t cap = a_.capacity() + panel_.capacity() + panelT_.capacity() + diag_.capacity();
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        cap += sq_.capacity();
+#endif
+        return cap * 8;
     }
     double* row(uint32_t r) { return a_.data() + rowOff(r); }
     const double* row(uint32_t r) const { return a_.data() + rowOff(r); }
     const std::vector<double>& data() const { return a_; }
 
     void zero(Pool& pool, int nthreads) {
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        sq_valid_ = false;
+#endif
         const uint64_t n = a_.size();
         const int nt = taskCount((int64_t)n, 1 << 22, nthreads);
         pool.run(nt, nthreads, [&](int t, int) {
@@ -71,6 +99,13 @@ public:
     void factor(Pool& pool, int nthreads, const double* diag = nullptr, double rel = 0) {
         diag_in_ = diag;
         rel_ = rel;
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        sq_valid_ = false;
+        if (n_ >= 96u && n_ <= 6144u && !spirula::env_on("SFM_BA_NO_BLAS")) {
+            factorAccelerate(pool, nthreads);
+            return;
+        }
+#endif
         const uint32_t nb = (n_ + kBlock - 1) / kBlock;
 #if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(__FMA__)
         const bool avx = !diag && n_ >= 3 * kBlock && hasAvx();
@@ -252,6 +287,12 @@ private:
     }
 
     void solveInPlace(double* g, Pool& pool, int nthreads) {
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+        if (sq_valid_) {
+            detail::blasPotrsUpper(n_, sq_.data(), g);
+            return;
+        }
+#endif
         const uint32_t nb = (n_ + kBlock - 1) / kBlock;
         for (uint32_t k = 0; k < nb; k++) {
             const uint32_t base = k * kBlock, m = std::min(kBlock, n_ - base);
@@ -298,6 +339,106 @@ private:
     }
 
     std::vector<double> a_, panel_, panelT_, diag_;
+#if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
+    std::vector<double> sq_;
+    bool sq_valid_ = false;
+
+    // Multi-core Apple Accelerate AMX Cholesky (dpotrf_) with guarded fallback
+    // for near-singular matrices and coarse preconditioner diagonal floors.
+    void factorAccelerate(Pool& pool, int nthreads) {
+        const uint32_t n = n_;
+        sq_.resize((size_t)n * n);
+        const int nt = taskCount((int64_t)n, 64, nthreads);
+        auto unpack = [&] {
+            pool.run(nt, nthreads, [&](int t, int) {
+                int64_t lo, hi;
+                taskRange((int64_t)n, nt, t, lo, hi);
+                for (int64_t r = lo; r < hi; ++r)
+                    std::memcpy(sq_.data() + (size_t)r * n, row((uint32_t)r),
+                                (size_t)(r + 1) * sizeof(double));
+            });
+        };
+        unpack();
+
+        if (!diag_in_ && n <= 900u) {
+            if (detail::blasPotrfUpper(n, sq_.data(), n) == 0) {
+                sq_valid_ = true;
+                return;
+            }
+            // Degenerate pivot: restore and run pivot-guarded blocked Cholesky.
+            unpack();
+        }
+
+        constexpr uint32_t kBlasBlk = 256u;
+        for (uint32_t base = 0; base < n; base += kBlasBlk) {
+            const uint32_t m = std::min(kBlasBlk, n - base);
+            bool diag_done = false;
+            if (!diag_in_) {
+                // Save updated diagonal block so a non-SPD pivot falls back cleanly.
+                diag_.resize((size_t)m * m);
+                for (uint32_t r = 0; r < m; ++r)
+                    std::memcpy(&diag_[(size_t)r * m],
+                                sq_.data() + (size_t)(base + r) * n + base,
+                                (r + 1) * sizeof(double));
+                diag_done = detail::blasPotrfUpper(m, sq_.data() + (size_t)base * n + base, n) == 0;
+                if (!diag_done) {
+                    for (uint32_t r = 0; r < m; ++r)
+                        std::memcpy(sq_.data() + (size_t)(base + r) * n + base,
+                                    &diag_[(size_t)r * m], (r + 1) * sizeof(double));
+                }
+            }
+            if (!diag_done) {
+                for (uint32_t j = 0; j < m; ++j) {
+                    double* Rj = sq_.data() + (size_t)(base + j) * n + base;
+                    const double d = !diag_in_
+                                         ? std::sqrt(Rj[j] > 1e-30 ? Rj[j] : 1e-30)
+                                         : std::sqrt(Rj[j] > rel_ * diag_in_[base + j]
+                                                         ? Rj[j]
+                                                         : std::max(diag_in_[base + j], 1e-30));
+                    Rj[j] = d;
+                    const double inv = 1.0 / d;
+                    for (uint32_t r = j + 1; r < m; ++r) {
+                        double* Rr = sq_.data() + (size_t)(base + r) * n + base;
+                        const double f = Rr[j] * inv;
+                        Rr[j] = f;
+                        for (uint32_t c = j + 1; c <= r; ++c)
+                            Rr[c] -= f * sq_[(size_t)(base + c) * n + base + j];
+                    }
+                }
+            }
+            const uint32_t rest = n - base - m;
+            if (!rest) break;
+            const uint32_t rbase = base + m;
+            double* Lkk = sq_.data() + (size_t)base * n + base;
+            double* Lpanel = sq_.data() + (size_t)rbase * n + base;
+            const uint32_t tb = (rest + kBlasBlk - 1u) / kBlasBlk;
+            pool.run((int)tb, nthreads, [&](int bi, int) {
+                const uint32_t r0 = (uint32_t)bi * kBlasBlk;
+                const uint32_t mr = std::min(kBlasBlk, rest - r0);
+                detail::blasTrsmLowerRightT(mr, m, Lkk, n, Lpanel + (size_t)r0 * n, n);
+            });
+            const int ntiles = (int)(tb * (tb + 1u) / 2u);
+            pool.run(ntiles, nthreads, [&](int t, int) {
+                uint32_t bi = (uint32_t)((std::sqrt(8.0 * t + 1.0) - 1.0) * 0.5);
+                while ((uint64_t)(bi + 1) * (bi + 2) / 2 <= (uint64_t)t) bi++;
+                while ((uint64_t)bi * (bi + 1) / 2 > (uint64_t)t) bi--;
+                const uint32_t bj = (uint32_t)(t - (int)(bi * (bi + 1) / 2));
+                const uint32_t r0 = bi * kBlasBlk, c0 = bj * kBlasBlk;
+                const uint32_t mr = std::min(kBlasBlk, rest - r0);
+                const uint32_t nc = std::min(kBlasBlk, rest - c0);
+                double* C = sq_.data() + (size_t)(rbase + r0) * n + (rbase + c0);
+                const double* A = Lpanel + (size_t)r0 * n;
+                if (bi == bj) {
+                    detail::blasSyrkLowerSub(mr, m, A, n, C, n);
+                } else {
+                    const double* B = Lpanel + (size_t)c0 * n;
+                    detail::blasGemmNtSub(mr, nc, m, A, n, B, n, C, n);
+                }
+            });
+        }
+        sq_valid_ = true;
+    }
+#endif
     const double* diag_in_ = nullptr;
     double rel_ = 0;
     uint32_t n_ = 0;

@@ -11,5 +11,10 @@ bool metal_attention(const Tensor& out, const Tensor& q, const Tensor& k, const 
 bool metal_gemm(const Tensor& out, const Tensor& x, const Tensor& w, const Tensor& bias,
                 const Tensor& residual, Act act, float alpha, int64_t x_row_stride,
                 float x_scale = 1.0f);
+bool metal_conv2d(const Tensor& out, const Tensor& in, const Tensor& w, int kh, int kw,
+                  const ConvOpts& o);
+bool metal_conv2d_depthwise(const Tensor& out, const Tensor& in, const Tensor& w, int kh, int kw,
+                            const ConvOpts& o);
+bool metal_resize_bilinear(const Tensor& out, const Tensor& in, bool align_corners);
 
 }  // namespace nn

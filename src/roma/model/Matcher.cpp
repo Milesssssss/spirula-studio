@@ -12,27 +12,6 @@
 namespace spirula::roma {
 namespace {
 
-Tensor embedding_basis(Arena& arena, const Weights& weights, int height, int width) {
-    const auto& omega = weights.matcherOmega();
-    const float scale = weights.matcherScale();
-    const int64_t n = (int64_t)height * width;
-    std::vector<float> host((size_t)n * 1024);
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x) {
-            const float gx = 2.0f * (x + 0.5f) / width - 1.0f;
-            const float gy = 2.0f * (y + 0.5f) / height - 1.0f;
-            const size_t token = (size_t)y * width + x;
-            for (int j = 0; j < 512; ++j) {
-                const float v = scale * (omega[j * 2] * gx + omega[j * 2 + 1] * gy);
-                host[(size_t)j * n + token] = std::sin(v);
-                host[(size_t)(j + 512) * n + token] = std::cos(v);
-            }
-        }
-    Tensor out = nn::arena_tensor(arena, DType::F32, 1024, n);
-    nn::tensor_from_host(out, host.data(), (int64_t)host.size());
-    return out;
-}
-
 void match_embedding(Arena& arena, const Tensor& source, const Tensor& target,
                      const Tensor& basis, const Tensor& output, float temperature) {
     ArenaScope scope(arena);
@@ -41,9 +20,11 @@ void match_embedding(Arena& arena, const Tensor& source, const Tensor& target,
     Tensor normalized_b = nn::arena_tensor(arena, DType::F32, n, 1024);
     nn::l2_normalize_rows(normalized_a, source);
     nn::l2_normalize_rows(normalized_b, target);
-    for (int64_t start = 0; start < n; start += 128) {
+    // Keep scores <= 32 MiB while avoiding tiny chunks that fragment Metal sections.
+    const int64_t tile = std::min<int64_t>(n, std::max<int64_t>(128, (32ll << 20) / (n * 4)));
+    for (int64_t start = 0; start < n; start += tile) {
         ArenaScope tile_scope(arena);
-        const int64_t count = std::min<int64_t>(128, n - start);
+        const int64_t count = std::min<int64_t>(tile, n - start);
         Tensor scores = nn::arena_tensor(arena, DType::F32, count, n);
         nn::matmul_nt(scores, normalized_a.slice0(start, count), normalized_b, 1.0f / temperature);
         nn::softmax_rows(scores, scores);
@@ -84,10 +65,12 @@ void coarse_match(Arena& arena, const Weights& weights,
     linear_layer(weights, "matcher.mv_vit.projector", x, input);
     nn::StageDump dump("ROMA_DUMP");
     dump.tensor("matcher_projected", x, {2, gh, gw, 768});
-    Tensor freqs = position_frequencies(arena, gh, gw, weights.matcherPeriods());
+    Tensor freqs = weights.matcherFreqs(gh, gw);
+    Tensor x_alt = nn::metal_enabled() ? nn::arena_tensor(arena, DType::F32, 2 * n, 768) : Tensor{};
     for (int block = 0; block < 12; ++block) {
         transformer_block(arena, weights, "matcher.mv_vit.blocks." + std::to_string(block), x, 12, 1e-6f,
-                          block % 2 ? freqs : Tensor{}, 0, block % 2 ? 2 : 1);
+                          block % 2 ? freqs : Tensor{}, 0, block % 2 ? 2 : 1, false, x_alt);
+        if (x_alt.valid()) std::swap(x, x_alt);
         dump.tensor(("matcher_block_" + std::to_string(block)).c_str(), x, {2, gh, gw, 768});
     }
     Tensor norm = nn::arena_tensor(arena, DType::F32, 2 * n, 768);
@@ -95,7 +78,7 @@ void coarse_match(Arena& arena, const Weights& weights,
     Tensor mv = nn::arena_tensor(arena, DType::F32, 2 * n, 1024);
     linear_layer(weights, "matcher.mv_vit.output_projector", mv, norm);
     dump.tensor("matcher_mv", mv, {2, gh, gw, 1024});
-    Tensor basis = embedding_basis(arena, weights, gh, gw);
+    Tensor basis = weights.matcherBasis(gh, gw);
     const float temperature = weights.matcherTemperature();
     NN_CHECK(std::isfinite(temperature) && temperature > 0, "RoMa matcher temperature must be positive");
     for (int direction = 0; direction < (output_ba.valid() ? 2 : 1); ++direction) {

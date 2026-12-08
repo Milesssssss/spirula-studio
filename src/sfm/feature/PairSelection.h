@@ -12,6 +12,7 @@
 
 #include "sfm/core/Features.h"
 #include "sfm/core/IndexedJobs.h"
+#include "sfm/feature/InvertedIndex.h"
 #include "sfm/feature/Matcher.h"
 #include "sfm/feature/Pairing.h"
 
@@ -187,12 +188,27 @@ inline std::vector<std::pair<uint32_t, uint32_t>> prefilterPairs(
     if (n < 2) return {};
     const size_t all_ordered = (size_t)n * (n - 1);
     const bool coarse = opt.coarse_features > 0 && n >= opt.coarse_min_images;
+    const bool use_inv_index = coarse && n >= 64u;
+
+    // Gather fine query/train subsets once; coarse reuses their top-ranked prefix when smaller.
+    std::vector<FeatureSet> owned(n + (opt.train_features == 0 ? 0 : (size_t)n));
+    detail::gatherTopScaleSubsets(feats, opt.num_features, opt.train_features, opt.num_threads, owned);
 
     // ---- candidates ------------------------------------------------------
-    // Either every pair, or the shortlist a symmetric mini-vs-mini pass keeps.
+    // Either every pair, an O(N) inverted-index shortlist, or small-N GPU brute force.
     std::vector<std::pair<uint32_t, uint32_t>> cand;
     size_t done_pairs = 0;
-    if (coarse) {
+    if (use_inv_index) {
+        if (opt.coarse_features <= opt.num_features) {
+            cand = detail::invertedIndexShortlist(owned, opt.coarse_features,
+                                                  opt.coarse_neighbors, opt.num_threads);
+        } else {
+            std::vector<FeatureSet> mini(n);
+            detail::gatherTopScaleSubsets(feats, opt.coarse_features, 0, opt.num_threads, mini);
+            cand = detail::invertedIndexShortlist(mini, opt.coarse_features,
+                                                  opt.coarse_neighbors, opt.num_threads);
+        }
+    } else if (coarse) {
         std::vector<FeatureSet> mini(n);
         detail::gatherTopScaleSubsets(feats, opt.coarse_features, 0, opt.num_threads, mini);
         std::vector<const FeatureSet*> sets(2 * (size_t)n);
@@ -223,8 +239,6 @@ inline std::vector<std::pair<uint32_t, uint32_t>> prefilterPairs(
 
     // ---- the deciding score ----------------------------------------------
     // Uncapped train sides borrow descriptors to avoid duplicating the full feature store.
-    std::vector<FeatureSet> owned(n + (opt.train_features == 0 ? 0 : (size_t)n));
-    detail::gatherTopScaleSubsets(feats, opt.num_features, opt.train_features, opt.num_threads, owned);
     std::vector<const FeatureSet*> sets(2 * (size_t)n);
     for (uint32_t i = 0; i < n; i++) {
         sets[i] = &owned[i];
