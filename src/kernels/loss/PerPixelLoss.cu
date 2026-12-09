@@ -128,6 +128,7 @@ __global__ void per_pixel_losses_forward_kernel(
     bool has_mask,                          // gt_alpha buffer present (per-pixel mask)
     bool segment_and_ignore_mask,           // 0=ignore, 1=keep, 2=segment
     float saturation_threshold,
+    const float* __restrict__ clip_keep,    // ssim_keep_coverage of the photo, or null
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     float* __restrict__ out_loss_map,  // non differentiable
     float* __restrict__ out_losses
@@ -190,6 +191,7 @@ __global__ void per_pixel_losses_forward_kernel(
             has_mask,
             alpha_mask_v,
             saturation_threshold,
+            clip_keep ? 1.f - clip_keep[idx] : 0.f,
             loss_weights,
             &losses
         );
@@ -269,6 +271,7 @@ __global__ void per_pixel_losses_backward_kernel(
     bool has_mask,                          // gt_alpha buffer present
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* __restrict__ clip_keep,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     const float* __restrict__ v_out_losses,
     float3* __restrict__ v_render_rgb,
@@ -368,6 +371,7 @@ __global__ void per_pixel_losses_backward_kernel(
         has_mask,
         alpha_mask_v,
         saturation_threshold,
+        clip_keep ? 1.f - clip_keep[idx] : 0.f,
         loss_weights,
         v_losses,
         &temp_v_render_rgb,
@@ -496,9 +500,11 @@ static bool _ppl_is_rgb_only(
     const TorchTensorView& rgb_dist, const TorchTensorView& depth_dist,
     const TorchTensorView& normal_dist, const TorchTensorView& median_depth,
     const TorchTensorView& median_normal,
+    float saturation_threshold, const float* clip_keep,
     const FixedArray<float, (uint)LossWeightIndex::length>& w
 ) {
-    if (_has(ref_depth) || _has(render_normal) || _has(depth_normal) ||
+    if (saturation_threshold > 0.0f || clip_keep != nullptr ||
+        _has(ref_depth) || _has(render_normal) || _has(depth_normal) ||
         _has(ref_normal) || _has(rgb_dist) || _has(depth_dist) ||
         _has(normal_dist) || _has(median_depth) || _has(median_normal))
         return false;
@@ -763,6 +769,7 @@ static void _compute_per_pixel_losses_forward(
     bool has_mask,
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* clip_keep,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     long num_train_images,
     TorchTensorView camera_indices,
@@ -775,7 +782,8 @@ static void _compute_per_pixel_losses_forward(
     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
     if (_ppl_is_rgb_only(ref_depth, render_normal, depth_normal, ref_normal,
                          rgb_dist, depth_dist, normal_dist, median_depth,
-                         median_normal, loss_weights)) {
+                         median_normal, saturation_threshold, clip_keep,
+                         loss_weights)) {
         _ppl_with_formats(pixel_format(render_rgb), pixel_format(ref_rgb),
                           [&](auto rf_tag, auto gtf_tag) {
             per_pixel_losses_forward_rgb_fast_kernel<decltype(rf_tag)::value, decltype(gtf_tag)::value>
@@ -817,6 +825,7 @@ static void _compute_per_pixel_losses_forward(
             has_mask,
             segment_and_ignore_mask,
             saturation_threshold,
+            clip_keep,
             loss_weights,
             loss_map_ptr,
             raw_losses_ptr
@@ -855,6 +864,7 @@ static void _compute_per_pixel_losses_backward(
     bool has_mask,
     bool segment_and_ignore_mask,
     float saturation_threshold,
+    const float* clip_keep,
     float* raw_losses_ptr,
     FixedArray<float, (uint)LossWeightIndex::length> loss_weights,
     float* v_losses_ptr,
@@ -879,7 +889,8 @@ static void _compute_per_pixel_losses_backward(
     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
     if (_ppl_is_rgb_only(ref_depth, render_normal, depth_normal, ref_normal,
                          rgb_dist, depth_dist, normal_dist, median_depth,
-                         median_normal, loss_weights) &&
+                         median_normal, saturation_threshold, clip_keep,
+                         loss_weights) &&
         !_has(grads.v_ref_depth) && !_has(grads.v_ref_normal)) {
         auto zero_grad = [](const TorchTensorView& tv) {
             if (!_has(tv)) return;
@@ -939,6 +950,7 @@ static void _compute_per_pixel_losses_backward(
             has_mask,
             segment_and_ignore_mask,
             saturation_threshold,
+            clip_keep,
             loss_weights,
             v_raw_losses,
             _f3ptr(grads.v_render_rgb),
@@ -1619,6 +1631,12 @@ LossValues compute_multi_scale_per_pixel_losses(
         // the per-pixel kernel still runs to compute raw_losses (used for
         // grad / display) but doesn't write into the loss map.
         float* per_pixel_loss_map_ptr = _per_pixel_write ? loss_map_ptr : nullptr;
+        // The per-pixel terms' blown-highlight ring, and SSIM's coverage.
+        const float* clip_keep =
+            saturation_threshold > 0.0f && _has(ref_rgb_s[scale])
+                ? ssim_keep_coverage(render_rgb_s[scale], ref_rgb_s[scale],
+                                     TorchTensorView{}, saturation_threshold)
+                : nullptr;
         _compute_per_pixel_losses_forward(
             B, ppi, (int)Ws, (int)Hs,
             render_rgb_s[scale], ref_rgb_s[scale], render_depth_s[scale], ref_depth_s[scale],
@@ -1626,7 +1644,7 @@ LossValues compute_multi_scale_per_pixel_losses(
             rgb_dist_s[scale], depth_dist_s[scale], normal_dist_s[scale],
             median_depth_s[scale], median_normal_s[scale],
             ref_alpha_s[scale], has_mask, segment_and_ignore_mask, saturation_threshold,
-            loss_weights, num_train_images, camera_indices,
+            clip_keep, loss_weights, num_train_images, camera_indices,
             per_pixel_loss_map_ptr, raw_losses_ptr, losses_ptr
         );
 
@@ -1694,7 +1712,7 @@ LossValues compute_multi_scale_per_pixel_losses(
             rgb_dist_s[scale], depth_dist_s[scale], normal_dist_s[scale],
             median_depth_s[scale], median_normal_s[scale],
             ref_alpha_s[scale], has_mask, segment_and_ignore_mask, saturation_threshold,
-            raw_losses_ptr, loss_weights, _fptr(v_losses),
+            clip_keep, raw_losses_ptr, loss_weights, _fptr(v_losses),
             num_train_images, camera_indices, scale_grads
         );
 
@@ -1710,14 +1728,15 @@ LossValues compute_multi_scale_per_pixel_losses(
             ssim_val = fused_ssim_inplace_async(
                 render_rgb_s[scale], ref_rgb_s[scale], ref_alpha_s[scale],
                 -w_ssim, scale_grads.v_render_rgb, loss_map_scale, _map_w,
-                _ssim_mode, saturation_threshold, ssim_blur, ssim_readout);
+                _ssim_mode, saturation_threshold, ssim_blur, ssim_readout,
+                clip_keep);
         } else if (_ssim || _ssim_mode != (int)SsimLossMapMode::SsimNone) {
             fused_ssim_inplace(
                 render_rgb_s[scale], ref_rgb_s[scale], ref_alpha_s[scale],
                 _ssim ? -w_ssim : 0.0f,
                 _ssim ? scale_grads.v_render_rgb : TorchTensorView{},
                 /*return_ssim_val=*/false, loss_map_scale, _map_w,
-                _ssim_mode, saturation_threshold, ssim_blur);
+                _ssim_mode, saturation_threshold, ssim_blur, clip_keep);
         }
         TorchTensorView scielab_map = _scielab_map ? loss_map_scale : TorchTensorView{};
         if (_scielab && scale == 0) {

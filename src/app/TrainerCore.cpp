@@ -2,6 +2,7 @@
 
 #include "app/TrainerCore.h"
 #include "app/EarlyStopping.h"
+#include "app/RunName.h"
 #include "checkpoint/RegionCameras.h"
 #include "app/ForecastTrace.h"
 #include "backend/api/BackendRuntime.h"
@@ -787,7 +788,10 @@ EngineStepConfig build_step_config(const TrainConfig& c, const RunState& st, int
     cfg.optim.split_batch     = c.split_batch;
     cfg.optim.color_is_linear = st.splat_linear;
     cfg.optim.use_color_trust_region = st.splat_linear;
-    cfg.optim.eps_tr = 1e-6f * std::pow(0.01f, (float)step / std::max(max_steps_lr, 1));
+    cfg.optim.sh_relative_step = st.splat_linear && c.sh_relative_step;
+    // Wide while colours still have stops to travel (a light seeded at white),
+    // down to 1e-8 by the end (docs/notes/color-transfer.md).
+    cfg.optim.eps_tr = 1e-4f * std::pow(1e-4f, (float)step / std::max(max_steps_lr, 1));
 
     // ---- densify -------------------------------------------------------
     cfg.densify.refine_start_iter             = c.refine_start_iter;
@@ -1200,6 +1204,13 @@ void TrainerSession::setup_region() {
 void TrainerSession::check_config() {
     if (std::string what = train_config_error(cfg); !what.empty())
         throw std::runtime_error(what);
+    if (const std::string word = spirula::unknown_run_wildcard(cfg); !word.empty()) {
+#ifdef _WIN32
+        throw std::runtime_error(lfmt(lmsg::run_name_not_wildcard_windows, {word}));
+#else
+        log(lfmt(lmsg::run_name_not_wildcard, {word}));
+#endif
+    }
     if (!cfg.init_ply.empty() && !cfg.resume.empty())
         log(lmsg::warn_init_ply_ignored.get());
     else if (!cfg.init_ply.empty())
@@ -1384,6 +1395,7 @@ void TrainerSession::seed_at_random() {
 }
 
 void TrainerSession::load_dataset() {
+    cfg_as_set = cfg;
     // Written back into cfg, so config.json names the cloud this run used.
     if (cfg.seed_pointcloud.empty() && cfg.resume.empty() && cfg.random_init != "always" &&
         (cfg.init_ply.empty() || cfg.init_ply_add_points)) {
@@ -1584,12 +1596,12 @@ static void check_cuda_runtime() {
 }
 #endif  // SS_BACKEND_VULKAN
 
-// PPISP exposure seeds: 0.5 x EXIF EV (a bracketed +1 EV measures x2^0.49 in
-// the sRGB render) per POST-split slot, centred per group: all-factor images
-// together, the rest by folder and factor set (docs/datasets.md).
+// PPISP exposure seeds: `ev_scale` x EXIF EV per POST-split slot, centred per
+// group (docs/datasets.md). The scale is 1 for a gain on linear light, 0.5 on
+// the sRGB render, where a bracketed +1 EV measures x2^0.49.
 static std::vector<float> exif_exposure_evs(const ParsedDataset& ds,
                                             const PostSplitCameras& post,
-                                            bool arithmetic_mean,
+                                            bool arithmetic_mean, float ev_scale,
                                             int& n_found, int& n_groups) {
     const int64_t n = ds.num_cameras;
     constexpr unsigned kAll = sfm::kExifTime | sfm::kExifAperture | sfm::kExifIso;
@@ -1601,7 +1613,7 @@ static std::vector<float> exif_exposure_evs(const ParsedDataset& ds,
         const unsigned parts = sfm::exifExposureParts(e);
         double v;
         if (!sfm::exifExposureEv(e, v)) continue;
-        gain[i] = 0.5 * v;
+        gain[i] = ev_scale * v;
         const std::string dir =
             parts == kAll ? std::string()
                           : fs::path(ds.image_filenames[i]).parent_path().string();
@@ -1713,14 +1725,19 @@ void TrainerSession::setup_engine_steps() {
     // ---- Output dir ----------------------------------------------------
     if (!out_dir_override.empty()) {
         out_dir = fs::path(out_dir_override);
-    } else if (!cfg.output_dir_name.empty()) {
-        out_dir = fs::path(cfg.output_dir_prefix) / cfg.output_dir_name;
     } else {
-        std::time_t t = std::time(nullptr);
-        char stamp[32];
-        std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
+        // Settings as set, so the name is the GUI's preview; <seed> is what was used.
+        const bool dense = spirula::dense::is_dense_seed(cfg.data, cfg.seed_pointcloud);
         out_dir = fs::path(cfg.output_dir_prefix) /
-                  (fs::path(cfg.data).stem().string() + "_" + stamp);
+                  spirula::expand_run_name(cfg_as_set, {spirula::run_time_stamp(),
+                      spirula::run_seed_label(cfg, dense, random_seeded)});
+        // Never into another run's folder unasked; a resume means to go back to it.
+        std::error_code ec;
+        if (cfg.resume.empty() && fs::exists(out_dir, ec)) {
+            const fs::path taken = out_dir;
+            out_dir = spirula::next_free_run_dir(taken);
+            log(lfmt(lmsg::run_dir_exists_renamed, {taken.string(), out_dir.string()}));
+        }
     }
     fs::create_directories(out_dir);
     if (write_config_json) {
@@ -1970,8 +1987,11 @@ void TrainerSession::setup_engine_steps() {
         std::vector<float> exif_ev;
         if (cfg.ppisp_exposure_from_exif) {
             int n_exif = 0, n_groups = 0;
+            const bool linear_gain =
+                cfg.apply_ppisp_before_color_space && color.splat_linear;
             exif_ev = exif_exposure_evs(ds, post,
                                         cfg.ppisp_exposure_arithmetic_mean,
+                                        linear_gain ? 1.0f : 0.5f,
                                         n_exif, n_groups);
             if (n_exif > 0)
                 log(lfmt(lmsg::ppisp_exif_exposure,
@@ -2099,17 +2119,19 @@ std::future<void> TrainerSession::write_checkpoint(int step, bool full, bool per
         std::snprintf(suffix, sizeof suffix, "_step-%09d", step);
         basename += suffix;
     }
-    const std::string camera_hash = roi_cameras ? save_region_cameras(out_dir.string(), *roi_cameras) : "";
+    const CheckpointExport files{
+        cfg.background_export_height, basename, cfg.export_y_up, cfg.background_export_y_up,
+        roi_cameras ? save_region_cameras(out_dir.string(), *roi_cameras) : ""};
     const std::string root = out_dir.string();
     if (periodic) {
         const auto vram = _forecast.vram(false);
         auto save = engine_try_save_checkpoint_async(engine_mutex, vram.peak_mean,
-            root, full, step, cfg.background_export_height, basename, cfg.export_y_up, camera_hash);
+                                                     root, full, step, files);
         _perf.checkpoint(step, save.pending.valid(), save.reason);
         if (save.pending.valid()) return std::move(save.pending);
     }
     std::lock_guard<std::mutex> lk(engine_mutex);
-    engine_save_checkpoint(root, full, step, cfg.background_export_height, basename, cfg.export_y_up, camera_hash);
+    engine_save_checkpoint(root, full, step, files);
     return {};
 }
 

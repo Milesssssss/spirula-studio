@@ -606,6 +606,9 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // Per-channel DC color + clip radius for the trust-region SH update.
     float3 c_dc = float3(0.0f);
     float3 clip_dc = float3(0.0f);
+    // kColorTrust 2 (sh_relative_step): stepped in the DC's encoded space,
+    // linearized about the DC colour, behind the DC rail scaled by the rates.
+    float3 sh_step = float3(1.0f);  // d(dc)/dx per channel
     if (kColorTrust != 0 && inside) {
         c_dc = kSh0 * s.dc + float3(0.5f);
         float3 c_dc_clamped =
@@ -616,6 +619,14 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                                    4.0f * p.eps_tr * c_dc_clamped.y * inv_opac,
                                    4.0f * p.eps_tr * c_dc_clamped.z *
                                        inv_opac));
+        if (kColorTrust == 2) {
+            sh_step = float3(splat_dc_encode_inv_grad(s.dc.x),
+                             splat_dc_encode_inv_grad(s.dc.y),
+                             splat_dc_encode_inv_grad(s.dc.z));
+            clip_dc = float3(kSh0 * sqrt(2.0f * p.eps_tr * inv_opac) *
+                             (p.lr_features_sh /
+                              max(p.lr_features_dc, 1e-30f)));
+        }
     }
 
     if (kLevel == 0) {
@@ -631,7 +642,9 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             float v_sh_coeff =
                 g.v_sh[i / 3][i % 3] + reg_weight * sh_coeff;
             const int ch = i % 3;
-            if (kColorTrust != 0) {
+            if (kColorTrust == 2) {
+                v_sh_coeff *= sh_step[ch];
+            } else if (kColorTrust != 0) {
                 float c_ch = (ch == 0) ? c_dc.x : (ch == 1) ? c_dc.y
                                                             : c_dc.z;
                 // v_sh_coeff /= linear_rgb_to_srgb_grad(c_ch);
@@ -648,6 +661,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                                                                : clip_dc.z;
                 delta = clamp(delta, -clip, clip);
                 delta = isfinite(delta) ? delta : 0.0f;
+                if (kColorTrust == 2) delta *= sh_step[ch];
             }
             sh_v[i] = sh_coeff + delta;
             sh_g1[i] = g1;
@@ -708,11 +722,13 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         const float u_span = quant_bounds.y - quant_bounds.x;
         const float s_span = quant_bounds.w - quant_bounds.z;
         const float v_span = sh_value_old_mm.y - sh_value_old_mm.x;
-        float3 inv_srgb_grad = float3(1.0f);
-        if (kColorTrust != 0 && inside) {
-            inv_srgb_grad.x = 1.0f / linear_rgb_to_srgb_grad(c_dc.x);
-            inv_srgb_grad.y = 1.0f / linear_rgb_to_srgb_grad(c_dc.y);
-            inv_srgb_grad.z = 1.0f / linear_rgb_to_srgb_grad(c_dc.z);
+        float3 sh_grad_scale = float3(1.0f);
+        if (kColorTrust == 2 && inside) {
+            sh_grad_scale = sh_step;
+        } else if (kColorTrust != 0 && inside) {
+            sh_grad_scale.x = 1.0f / linear_rgb_to_srgb_grad(c_dc.x);
+            sh_grad_scale.y = 1.0f / linear_rgb_to_srgb_grad(c_dc.y);
+            sh_grad_scale.z = 1.0f / linear_rgb_to_srgb_grad(c_dc.z);
         }
 
         if (inside) {
@@ -735,7 +751,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                         quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
                     float sh_coeff = sh_value_old_mm.x + v_span * (float(vh) * inv16);
                     float v_sh_coeff = g.v_sh[j][ch] + reg_weight * sh_coeff;
-                    if (kColorTrust != 0) v_sh_coeff *= inv_srgb_grad[ch];
+                    if (kColorTrust != 0) v_sh_coeff *= sh_grad_scale[ch];
                     float g1_upd = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v_sh_coeff;
                     float g2_upd = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v_sh_coeff * v_sh_coeff;
                     float sh_delta = -lr_sh * g1_upd / (sqrt(max(g2_upd * ibc2, 0.0f)) + kFpboEps);
@@ -743,6 +759,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                         float clip = clip_dc[ch];
                         sh_delta = clamp(sh_delta, -clip, clip);
                         sh_delta = isfinite(sh_delta) ? sh_delta : 0.0f;
+                        if (kColorTrust == 2) sh_delta *= sh_step[ch];
                     }
                     float sh_updated = sh_coeff + sh_delta;
                     sh_value_new_mm.x = min(sh_value_new_mm.x, sh_updated);
@@ -828,7 +845,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                         quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
                     float sh_coeff = sh_value_old_mm.x + v_span * (float(vh) * inv16);
                     float v_sh_coeff = g.v_sh[j][ch] + reg_weight * sh_coeff;
-                    if (kColorTrust != 0) v_sh_coeff *= inv_srgb_grad[ch];
+                    if (kColorTrust != 0) v_sh_coeff *= sh_grad_scale[ch];
                     float g1_upd = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v_sh_coeff;
                     float g2_upd = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v_sh_coeff * v_sh_coeff;
                     float sh_delta = -lr_sh * g1_upd / (sqrt(max(g2_upd * ibc2, 0.0f)) + kFpboEps);
@@ -836,6 +853,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                         float clip = clip_dc[ch];
                         sh_delta = clamp(sh_delta, -clip, clip);
                         sh_delta = isfinite(sh_delta) ? sh_delta : 0.0f;
+                        if (kColorTrust == 2) sh_delta *= sh_step[ch];
                     }
                     float sh_updated = sh_coeff + sh_delta;
                     float2 us = qadam_g1g2_to_us(g1_upd, g2_upd);

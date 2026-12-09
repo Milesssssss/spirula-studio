@@ -24,6 +24,7 @@ namespace bacpu {
 
 #if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
 namespace detail {
+bool blasAvailable();
 int blasPotrfUpper(uint32_t m, double* a, uint32_t lda);
 void blasPotrsUpper(uint32_t n, double* a, double* b);
 void blasTrsmLowerRightT(uint32_t m, uint32_t n, const double* a, uint32_t lda,
@@ -101,7 +102,8 @@ public:
         rel_ = rel;
 #if defined(SS_HAVE_ACCELERATE) && SS_HAVE_ACCELERATE
         sq_valid_ = false;
-        if (n_ >= 96u && n_ <= 6144u && !spirula::env_on("SFM_BA_NO_BLAS")) {
+        if (n_ >= 96u && n_ <= 6144u && detail::blasAvailable() &&
+            !spirula::env_on("SFM_BA_NO_BLAS")) {
             factorAccelerate(pool, nthreads);
             return;
         }
