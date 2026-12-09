@@ -19,6 +19,7 @@ namespace {
 
 const spirula::i18n::Msg& quality_label(const spirula::dense::DenseConfig& config) {
     namespace D = spirula::i18n::msg::dense;
+    if (config.matches_preset("ultra-fast")) return D::quality_ultra_fast;
     if (config.matches_preset("fast")) return D::quality_fast;
     if (config.matches_preset("balanced")) return D::quality_balanced;
     if (config.matches_preset("high")) return D::quality_high;
@@ -132,7 +133,8 @@ void GuiApp::draw_dense_options() {
     ImGui::SetNextItemWidth(px(kFieldW));
     if (ui::BeginCombo(D::preset, quality_label(config).get())) {
         const std::pair<const char*, const spirula::i18n::Msg*> choices[] = {
-            {"fast", &D::quality_fast}, {"balanced", &D::quality_balanced}, {"high", &D::quality_high}};
+            {"ultra-fast", &D::quality_ultra_fast}, {"fast", &D::quality_fast},
+            {"balanced", &D::quality_balanced}, {"high", &D::quality_high}};
         for (const auto& [name, label] : choices)
             if (ui::Selectable(*label, config.matches_preset(name))) {
                 config.apply_preset(name);

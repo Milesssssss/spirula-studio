@@ -69,7 +69,7 @@ bool command_field(DenseConfig& config, std::string key, const std::string& valu
 }
 
 void help() {
-    std::printf("%s\n\n%s <dataset> [--preset fast|balanced|high|custom] [--config PATH]\n\n%s\n\n",
+    std::printf("%s\n\n%s <dataset> [--preset ultra-fast|fast|balanced|high|custom] [--config PATH]\n\n%s\n\n",
                 format(D::title, {}).c_str(), app::program_name().c_str(), format(D::help, {}).c_str());
     const DenseConfig defaults;
 #define SS_DENSE_HELP(key, member) { std::string name = #key; std::replace(name.begin(), name.end(), '_', '-'); \

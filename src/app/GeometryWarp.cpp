@@ -293,22 +293,66 @@ std::vector<float> resize_area(const uint8_t* src, int sw, int sh, int channels,
     std::vector<float> out((size_t)dw * dh * 3, 0.0f);
     if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || channels < 3)
         return out;
+    if (sw == dw && sh == dh) {
+        float lut[256];
+        for (int i = 0; i < 256; ++i) lut[i] = (float)(i / 255.0);
+        nn::parallel_for(dh, [&](int64_t y0, int64_t y1) {
+            for (int64_t y = y0; y < y1; ++y) {
+                const uint8_t* row = src + (size_t)y * sw * channels;
+                float* dst = out.data() + (size_t)y * dw * 3;
+                if (channels == 3) {
+                    const size_t n = (size_t)dw * 3;
+                    for (size_t i = 0; i < n; ++i) dst[i] = lut[row[i]];
+                } else {
+                    for (int x = 0; x < dw; ++x) {
+                        const uint8_t* p = row + (size_t)x * channels;
+                        dst[x * 3 + 0] = lut[p[0]];
+                        dst[x * 3 + 1] = lut[p[1]];
+                        dst[x * 3 + 2] = lut[p[2]];
+                    }
+                }
+            }
+        });
+        return out;
+    }
+    std::vector<int> sx0s((size_t)dw), sx1s((size_t)dw);
+    for (int x = 0; x < dw; ++x) {
+        sx0s[x] = (int)((double)x * sw / dw);
+        sx1s[x] = std::max(sx0s[x] + 1, (int)((double)(x + 1) * sw / dw));
+    }
     nn::parallel_for(dh, [&](int64_t y0, int64_t y1) {
         for (int64_t y = y0; y < y1; ++y) {
             const int sy0 = (int)((double)y * sh / dh);
             const int sy1 = std::max(sy0 + 1, (int)((double)(y + 1) * sh / dh));
+            const int yspan = sy1 - sy0;
+            float* dst = out.data() + (size_t)y * dw * 3;
             for (int x = 0; x < dw; ++x) {
-                const int sx0 = (int)((double)x * sw / dw);
-                const int sx1 = std::max(sx0 + 1, (int)((double)(x + 1) * sw / dw));
-                double acc[3] = {0, 0, 0};
-                for (int sy = sy0; sy < sy1; ++sy)
-                    for (int sx = sx0; sx < sx1; ++sx) {
-                        const uint8_t* p = &src[((size_t)sy * sw + sx) * channels];
-                        for (int c = 0; c < 3; ++c) acc[c] += p[c];
+                const int sx0 = sx0s[x], sx1 = sx1s[x];
+                const int64_t count = (int64_t)yspan * (sx1 - sx0);
+                const double n = (double)count * 255.0;
+                if (count <= 16000000) {
+                    uint32_t a0 = 0, a1 = 0, a2 = 0;
+                    for (int sy = sy0; sy < sy1; ++sy) {
+                        const uint8_t* p = &src[((size_t)sy * sw + sx0) * channels];
+                        for (int sx = sx0; sx < sx1; ++sx, p += channels) {
+                            a0 += p[0]; a1 += p[1]; a2 += p[2];
+                        }
                     }
-                const double n = (double)(sy1 - sy0) * (sx1 - sx0) * 255.0;
-                for (int c = 0; c < 3; ++c)
-                    out[((size_t)y * dw + x) * 3 + c] = (float)(acc[c] / n);
+                    dst[x * 3 + 0] = (float)(a0 / n);
+                    dst[x * 3 + 1] = (float)(a1 / n);
+                    dst[x * 3 + 2] = (float)(a2 / n);
+                } else {
+                    double a0 = 0, a1 = 0, a2 = 0;
+                    for (int sy = sy0; sy < sy1; ++sy) {
+                        const uint8_t* p = &src[((size_t)sy * sw + sx0) * channels];
+                        for (int sx = sx0; sx < sx1; ++sx, p += channels) {
+                            a0 += p[0]; a1 += p[1]; a2 += p[2];
+                        }
+                    }
+                    dst[x * 3 + 0] = (float)(a0 / n);
+                    dst[x * 3 + 1] = (float)(a1 / n);
+                    dst[x * 3 + 2] = (float)(a2 / n);
+                }
             }
         }
     });

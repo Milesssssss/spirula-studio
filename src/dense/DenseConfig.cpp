@@ -25,6 +25,7 @@ namespace {
 // that `was_neighbors` and `was_coverage` set before pairing followed the surface (docs/dense.md).
 struct Preset { const char* name; int low, high; bool bidirectional; int neighbors, stride, coverage, was_neighbors, was_coverage; };
 constexpr Preset kPresets[] = {
+    {"ultra-fast", 320, 0, false, 2, 1, 5, 0, 0},
     {"fast", 512, 0, false, 2, 2, 12, 4, 2},
     {"balanced", 640, 0, false, 3, 2, 12, 6, 3},
     {"high", 800, 1280, true, 4, 1, 16, 8, 0},
@@ -39,7 +40,8 @@ const Preset* find_preset(const std::string& name) {
 
 bool DenseConfig::migrate_pairing() {
     for (const auto& p : kPresets)
-        if (match.low_width == p.low && match.low_height == p.low && match.high_width == p.high && match.high_height == p.high &&
+        if (p.was_neighbors > 0 &&
+            match.low_width == p.low && match.low_height == p.low && match.high_width == p.high && match.high_height == p.high &&
             match.bidirectional == p.bidirectional && stride == p.stride &&
             pairs.neighbors == p.was_neighbors && pairs.reference_coverage == p.was_coverage) {
             pairs.neighbors = p.neighbors; pairs.reference_coverage = p.coverage;

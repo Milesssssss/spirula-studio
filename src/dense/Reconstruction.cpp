@@ -232,17 +232,28 @@ struct Reconstruction::Impl {
         if (pending_bytes >= pending_limit) flush();
     }
 
+    void flush_tile(uint32_t view, int row, const std::vector<Record>& records) {
+        if (records.empty()) return;
+        const auto path = tile(view, row);
+        std::ofstream stream(path, std::ios::binary | std::ios::app);
+        stream.write(reinterpret_cast<const char*>(records.data()), (std::streamsize)(records.size() * sizeof(Record)));
+        if (!stream) throw_write_failure(path, records.size() * sizeof(Record), errno);
+        tile_records[(size_t)view * tile_rows + row] += records.size();
+    }
+
     void flush() {
-        for (auto& [key, records] : pending) {
-            if (records.empty()) continue;
-            const auto path = tile(key.first, key.second);
-            std::ofstream stream(path, std::ios::binary | std::ios::app);
-            stream.write(reinterpret_cast<const char*>(records.data()), (std::streamsize)(records.size() * sizeof(Record)));
-            if (!stream) throw_write_failure(path, records.size() * sizeof(Record), errno);
-            tile_records[(size_t)key.first * tile_rows + key.second] += records.size();
-        }
+        for (auto& [key, records] : pending) flush_tile(key.first, key.second, records);
         pending.clear();
         pending_bytes = 0;
+    }
+
+    // Flushing only the completing reference avoids rewriting unrelated active views' tiles.
+    void flush_view(uint32_t view) {
+        for (auto it = pending.lower_bound({view, 0}); it != pending.end() && it->first.first == view;) {
+            flush_tile(it->first.first, it->first.second, it->second);
+            pending_bytes -= it->second.size() * sizeof(Record);
+            it = pending.erase(it);
+        }
     }
 
     fs::path kept_file(uint32_t v, const char* kind) const {
@@ -903,7 +914,7 @@ struct Reconstruction::Impl {
 
     void complete_reference(uint32_t v, bool background = false) {
         if (v >= views.size() || completed[v]) throw std::runtime_error("invalid or repeated dense reference completion");
-        flush(); completed[v] = true;
+        flush_view(v); completed[v] = true;
         if (!restored.empty() && restored[v]) {
             const auto& kept = kept_references[v];
             ReferenceResult result{kept_file(v, "reference"), kept_file(v, "tracks")};

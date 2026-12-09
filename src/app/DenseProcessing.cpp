@@ -6,6 +6,7 @@
 #include "app/GeometryWarp.h"
 #include "app/RunReport.h"
 #include "core/AtomicFile.h"
+#include "core/BufferedFile.h"
 #include "core/FileLock.h"
 #include "core/LongPath.h"
 #include "core/OwnedDirectory.h"
@@ -470,6 +471,7 @@ private:
         const auto c = camera(ds_, p.image);
         if (image.width != c.width || image.height != c.height) throw std::runtime_error("dense image size no longer agrees with the camera");
         std::vector<uint8_t> keep((size_t)image.width * image.height, 1);
+        bool masked = false;
         auto intersect = [&](std::vector<uint8_t> values, int w, int h, bool invert, bool band) {
             if (turns) turn_pixels(sfm::ExifTransform{turns, false}, 1, values, w, h);
             uint8_t pass[256];
@@ -486,13 +488,17 @@ private:
         };
         if (config_.use_masks && config_.alpha_masks) {
             int w, h; auto values = alpha(ds_.image_filenames[p.image], w, h);
-            if (!values.empty()) intersect(std::move(values), w, h, false, false);
+            if (!values.empty()) { intersect(std::move(values), w, h, false, false); masked = true; }
         }
         if (config_.use_masks && config_.training_masks && !ds_.mask_filenames.empty() && !ds_.mask_filenames[p.image].empty()) {
             int w, h; auto values = mask(ds_.mask_filenames[p.image], w, h);
             intersect(std::move(values), w, h, config_.invert_masks, true);
+            masked = true;
         }
-        if (config_.use_masks && config_.mask_boundary) edt::apply_mask_boundary_offset_in_place(keep.data(), image.height, image.width, (float)config_.mask_boundary);
+        if (config_.use_masks && config_.mask_boundary) {
+            edt::apply_mask_boundary_offset_in_place(keep.data(), image.height, image.width, (float)config_.mask_boundary);
+            masked = true;
+        }
         auto source = std::make_shared<Source>();
         source->width = image.width; source->height = image.height;
         if (config_.matching_space == "source")
@@ -501,17 +507,21 @@ private:
             const auto plan = warps_.get(c);
             source->rgb = resize_area(image.data.data(), image.width, image.height, 3, plan->sampleWidth(), plan->sampleHeight());
         }
-        std::vector<uint8_t> horizontal(keep.size());
-        for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
-            const size_t i = (size_t)y * image.width + x;
-            horizontal[i] = keep[i] & keep[(size_t)y * image.width + std::max(0, x - 1)] &
-                keep[(size_t)y * image.width + std::min(image.width - 1, x + 1)];
-        }
-        source->keep.resize(keep.size());
-        for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
-            const size_t i = (size_t)y * image.width + x;
-            source->keep[i] = horizontal[i] & horizontal[(size_t)std::max(0, y - 1) * image.width + x] &
-                horizontal[(size_t)std::min(image.height - 1, y + 1) * image.width + x];
+        if (!masked) {
+            source->keep = std::move(keep);
+        } else {
+            std::vector<uint8_t> horizontal(keep.size());
+            for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
+                const size_t i = (size_t)y * image.width + x;
+                horizontal[i] = keep[i] & keep[(size_t)y * image.width + std::max(0, x - 1)] &
+                    keep[(size_t)y * image.width + std::min(image.width - 1, x + 1)];
+            }
+            source->keep.resize(keep.size());
+            for (int y = 0; y < image.height; ++y) for (int x = 0; x < image.width; ++x) {
+                const size_t i = (size_t)y * image.width + x;
+                source->keep[i] = horizontal[i] & horizontal[(size_t)std::max(0, y - 1) * image.width + x] &
+                    horizontal[(size_t)std::min(image.height - 1, y + 1) * image.width + x];
+            }
         }
         if (config_.matching_space == "source") dump_source_pixels(p.image,ds_.image_filenames[p.image],*source);
         return source;
@@ -756,14 +766,18 @@ bool cached_prediction(const fs::path& path, const DenseConfig& config, roma::Pa
     return read_prediction(in, p.forward, w, h, true) && read_prediction(in, p.backward, w, h, config.match.bidirectional) && in.peek() == EOF;
 }
 
-void cache_prediction(const fs::path& path, const roma::PairPrediction& p) {
+void cache_prediction(BufferedOutputFile& out, size_t buffer_bytes, const fs::path& path, const roma::PairPrediction& p) {
     const fs::path part = sibling(path, ".part");
-    std::ofstream out(part, std::ios::binary | std::ios::trunc);
+    out.clear();
+    out.open(part, std::ios::binary | std::ios::trunc, buffer_bytes);
     out.write("SSROMA03", 8); write_prediction(out, p.forward); write_prediction(out, p.backward);
     out.flush();
-    if (!out) throw_write_failure(part, 8 + (uint64_t)(p.forward.warp.size() + p.forward.overlap.size() + p.forward.precision.size() +
-        p.backward.warp.size() + p.backward.overlap.size() + p.backward.precision.size()) * sizeof(float), errno);
+    const int flush_err = errno;
+    const bool flush_ok = (bool)out;
     out.close();
+    if (!flush_ok || !out) throw_write_failure(part, 8 + (uint64_t)(p.forward.warp.size() + p.forward.overlap.size() +
+        p.forward.precision.size() + p.backward.warp.size() + p.backward.overlap.size() +
+        p.backward.precision.size()) * sizeof(float), flush_ok ? errno : flush_err);
     replace_file(part, path);
 }
 
@@ -1283,12 +1297,58 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
         session.setFeatureCacheBudget(room > reserve ? room - reserve : 0);
 #endif
     };
-    struct Matched { PairJob job; Pixels::Future a, b; roma::PairPrediction prediction; bool store = false, resumed = false, inferred = false; };
+    struct Matched { PairJob job; Pixels::Future a, b; std::shared_ptr<const roma::PairPrediction> prediction; bool store = false, resumed = false, inferred = false; };
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<Matched> queue;
     bool closed = false, discard = false;
     std::exception_ptr failure;
+    // Predictions write to disk off the consumer thread so reconstruction and GPU matching do not stall on I/O.
+    struct PendingCache { fs::path file; std::shared_ptr<const roma::PairPrediction> prediction; };
+    std::mutex cache_mutex;
+    std::condition_variable cache_changed;
+    std::deque<PendingCache> cache_queue;
+    bool cache_closed = false, cache_discard = false;
+    const int match_w = config.match.high_width ? config.match.high_width : config.match.low_width;
+    const int match_h = config.match.high_height ? config.match.high_height : config.match.low_height;
+    const uint64_t pred_bytes_est = (uint64_t)match_w * match_h * 6 * sizeof(float) * (config.match.bidirectional ? 2 : 1);
+    const size_t cache_queue_limit = std::clamp<size_t>((size_t)(resources.image_cache_bytes / 16 / std::max<uint64_t>(1, pred_bytes_est)), 1, 4);
+    const size_t cache_io_bytes = disk_io_buffer_bytes(resources.image_cache_bytes);
+    auto record_failure = [&](std::exception_ptr error) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!failure) failure = error;
+            discard = true;
+            queue.clear();
+        }
+        changed.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            cache_discard = true;
+            cache_queue.clear();
+        }
+        cache_changed.notify_all();
+    };
+    std::thread cache_writer([&] {
+        BufferedOutputFile stream;
+        for (;;) {
+            PendingCache entry;
+            {
+                std::unique_lock<std::mutex> lock(cache_mutex);
+                cache_changed.wait(lock, [&] { return cache_closed || cache_discard || !cache_queue.empty(); });
+                if (cache_discard || cache_queue.empty()) return;
+                entry = std::move(cache_queue.front());
+                cache_queue.pop_front();
+            }
+            cache_changed.notify_all();
+            try {
+                cache_prediction(stream, cache_io_bytes, entry.file, *entry.prediction);
+            } catch (...) {
+                record_failure(std::current_exception());
+                return;
+            }
+        }
+    });
     // Cached predictions only serve resume and reuse, so a nearly full disk stops collecting them.
     auto disk_has_room = [&](const roma::PairPrediction& p) {
         std::error_code error;
@@ -1312,9 +1372,16 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
             try {
                 if (item.resumed) reconstruction.skip_pair(item.job.a,item.job.b);
                 else {
-                    if (item.store && disk_has_room(item.prediction)) cache_prediction(item.job.file,item.prediction);
+                    if (item.store && disk_has_room(*item.prediction)) {
+                        std::unique_lock<std::mutex> lock(cache_mutex);
+                        cache_changed.wait(lock, [&] { return cache_queue.size() < cache_queue_limit || cache_discard; });
+                        if (cache_discard) return;
+                        cache_queue.push_back({item.job.file, item.prediction});
+                        lock.unlock();
+                        cache_changed.notify_all();
+                    }
                     const auto pa = item.a.get(), pb = item.b.get();
-                    reconstruction.add_pair(item.job.a,item.job.b,*pa,*pb,item.prediction);
+                    reconstruction.add_pair(item.job.a,item.job.b,*pa,*pb,*item.prediction);
                 }
                 if (--remaining[item.job.a] == 0) reconstruction.complete_reference(item.job.a,true);
                 if (config.matching_space != "source" && --remaining[item.job.b] == 0) reconstruction.complete_reference(item.job.b,true);
@@ -1323,11 +1390,7 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
                 if (progress) progress(matching ? "match" : "replay",result.pairs,job_count);
                 live.write(reconstruction, false);
             } catch (...) {
-                std::lock_guard<std::mutex> lock(mutex);
-                failure = std::current_exception();
-                discard = true;
-                queue.clear();
-                changed.notify_all();
+                record_failure(std::current_exception());
                 return;
             }
         }
@@ -1338,7 +1401,20 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
             closed = true; discard = discard || drop;
         }
         changed.notify_all();
+        if (drop) {
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex);
+                cache_closed = true; cache_discard = true; cache_queue.clear();
+            }
+            cache_changed.notify_all();
+        }
         if (consumer.joinable()) consumer.join();
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            cache_closed = true; cache_discard = cache_discard || drop;
+        }
+        cache_changed.notify_all();
+        if (cache_writer.joinable()) cache_writer.join();
     };
     struct StopGuard { std::function<void(bool)> stop; ~StopGuard() { if (stop) stop(true); } } guard{stop};
     double model_load_seconds = 0, inference_seconds = 0;
@@ -1367,12 +1443,16 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
         const auto job = job_at(k); item.job = job;
         // A pair between two kept references needs neither pixels nor a prediction.
         item.resumed = reconstruction.pair_restored(job.a,job.b);
-        if (!item.resumed) { item.a = pixels.get(job.a); item.b = pixels.get(job.b); }
-        bool cached = item.resumed || cached_prediction(job.file,config,item.prediction);
-        if (!cached && config.matching_space == "rectified" && cached_prediction(job.legacy,config,item.prediction))
+        std::shared_ptr<roma::PairPrediction> prediction;
+        if (!item.resumed) {
+            item.a = pixels.get(job.a); item.b = pixels.get(job.b);
+            prediction = std::make_shared<roma::PairPrediction>();
+        }
+        bool cached = item.resumed || cached_prediction(job.file,config,*prediction);
+        if (!cached && config.matching_space == "rectified" && cached_prediction(job.legacy,config,*prediction))
             cached = item.store = true;
-        if (!cached && config.match.bidirectional && cached_prediction(job.reverse,config,item.prediction)) {
-            std::swap(item.prediction.forward,item.prediction.backward); cached = item.store = true;
+        if (!cached && config.match.bidirectional && cached_prediction(job.reverse,config,*prediction)) {
+            std::swap(prediction->forward,prediction->backward); cached = item.store = true;
         }
         if (item.resumed) ++result.resumed_pairs;
         else if (cached) ++result.cached_pairs;
@@ -1391,18 +1471,19 @@ DenseResult dense_run(const std::string& dataset_path, const spirula::dense::Den
             options.progress = [&](const char* stage) { check_cancel(cancel); if (previous) previous(stage); };
             cap_feature_cache();
             const auto match_start = std::chrono::steady_clock::now();
-            item.prediction = session.matchCached(job.a,pa->rgb.data(),pa->width,pa->height,
-                                                  job.b,pb->rgb.data(),pb->width,pb->height,options);
+            *prediction = session.matchCached(job.a,pa->rgb.data(),pa->width,pa->height,
+                                              job.b,pb->rgb.data(),pb->width,pb->height,options);
             inference_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - match_start).count();
             item.store = item.inferred = true;
             report_device(memory, session);
         }
-        if (!item.resumed) dump_pair_prediction(job.a,job.b,item.prediction);
+        item.prediction = std::move(prediction);
+        if (!item.resumed) dump_pair_prediction(job.a,job.b,*item.prediction);
         std::unique_lock<std::mutex> lock(mutex);
-        const uint64_t prediction_bytes = (uint64_t)item.prediction.forward.width * item.prediction.forward.height *
+        const uint64_t prediction_bytes = item.resumed ? 0 : (uint64_t)item.prediction->forward.width * item.prediction->forward.height *
                                           6 * sizeof(float) * (config.match.bidirectional ? 2 : 1);
         const uint64_t held_bytes = item.resumed ? 1 : prediction_bytes + pixels.bytes(job.a) + pixels.bytes(job.b);
-        const uint64_t queue_capacity = std::max<uint64_t>(1,resources.image_cache_bytes / 4 / std::max<uint64_t>(1,held_bytes));
+        const uint64_t queue_capacity = std::max<uint64_t>(1, resources.image_cache_bytes * 3 / 16 / std::max<uint64_t>(1, held_bytes));
         changed.wait(lock, [&] { return queue.size() < queue_capacity || discard; });
         if (discard) break;
         queue.push_back(std::move(item));

@@ -10,9 +10,9 @@
 
 namespace spirula::dense {
 
-// Fast, balanced and high set matching size, pairing and density together; turbo,
-// base and precise are the older matcher-only presets that saved settings still name.
-inline constexpr const char* kDensePresets[] = {"fast", "balanced", "high"};
+// Ultra-fast, fast, balanced and high set matching size, pairing and density together;
+// turbo, base and precise are the older matcher-only presets that saved settings still name.
+inline constexpr const char* kDensePresets[] = {"ultra-fast", "fast", "balanced", "high"};
 inline bool is_dense_preset(const std::string& name) {
     for (const char* preset : kDensePresets) if (name == preset) return true;
     return false;

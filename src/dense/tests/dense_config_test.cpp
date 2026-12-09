@@ -41,6 +41,11 @@ int main() {
             preset.pairs.neighbors += 1;
             require(!preset.matches_preset(name), "an edited preset still reads as unedited");
         }
+        config.apply_preset("ultra-fast");
+        config.validate_run();
+        require(config.match.low_width == 320 && config.match.high_width == 0 && !config.effective_cycle_check() &&
+                config.pairs.neighbors == 2 && config.pairs.reference_coverage == 5 && config.stride == 1 &&
+                config.matches_preset("ultra-fast"), "ultra-fast preset settings differ");
         config.apply_preset("high");
         require(config.match.high_width == 1280 && config.effective_cycle_check() && config.pairs.reference_coverage > 0 &&
                 config.stride == 1, "high quality preset is not the full-quality setting");
