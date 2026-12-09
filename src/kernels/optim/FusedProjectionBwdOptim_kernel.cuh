@@ -103,10 +103,44 @@ __device__ inline float4 _block_reduce_minmax_f4(float4 mm) {
 }
 
 
+template<int BLOCK_SIZE>
+__device__ inline void _block_reduce_5x_minmax_f4(float4 (&mm)[5]) {
+    static_assert(BLOCK_SIZE > 0 && BLOCK_SIZE % WARP_SIZE == 0);
+    constexpr int kWarps = BLOCK_SIZE / WARP_SIZE;
+    auto warp = cg::tiled_partition<WARP_SIZE>(cg::this_thread_block());
+    __shared__ float4 stage[5][kWarps];
+    #pragma unroll
+    for (int a = 0; a < 5; ++a) {
+        if (!isfinite(mm[a].x)) mm[a].x =  1e30f;
+        if (!isfinite(mm[a].y)) mm[a].y = -1e30f;
+        if (!isfinite(mm[a].z)) mm[a].z =  1e30f;
+        if (!isfinite(mm[a].w)) mm[a].w = -1e30f;
+        mm[a].x = cg::reduce(warp, mm[a].x, cg::less<float>());
+        mm[a].y = cg::reduce(warp, mm[a].y, cg::greater<float>());
+        mm[a].z = cg::reduce(warp, mm[a].z, cg::less<float>());
+        mm[a].w = cg::reduce(warp, mm[a].w, cg::greater<float>());
+        if (threadIdx.x % WARP_SIZE == 0)
+            stage[a][threadIdx.x / WARP_SIZE] = mm[a];
+    }
+    __syncthreads();
+    if (threadIdx.x < 5u) {
+        float4 r = make_float4(1e30f, -1e30f, 1e30f, -1e30f);
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            const float4 v = stage[threadIdx.x][w];
+            r.x = fminf(r.x, v.x); r.y = fmaxf(r.y, v.y);
+            r.z = fminf(r.z, v.z); r.w = fmaxf(r.w, v.w);
+        }
+        stage[threadIdx.x][0] = r;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int a = 0; a < 5; ++a) mm[a] = stage[a][0];
+}
+
 // Per-attribute non-SH Adam-state quantization helper. Wraps the
 // QuantizedAdamState<16, 256> codec for an attribute with PRIMS primitives
-// per splat (means/scales/features_dc: 3, quats: 4, opacities: 1). Each
-// per-splat "cell run" is PRIMS contiguous codec cells at base PRIMS*gid.
+// per splat (means/scales/features_dc: 3, quats: 4, opacities: 1).
 template<int PRIMS>
 struct _NonShQ {
     using NQB = QuantizedAdamState<16, 256>;
@@ -125,13 +159,15 @@ struct _NonShQ {
         }
     }
 
-    // Accumulate per-thread (u, log_s) min/max from (g1, g2) primitives into mm.
-    __device__ static inline void accumulate(
-        const float* __restrict__ g1, const float* __restrict__ g2, float4& mm
+    // Convert (g1, g2) -> (u, log_s) once, store in-place, and update mm.
+    __device__ static inline void accumulate_save(
+        float* __restrict__ g1_to_u, float* __restrict__ g2_to_ls, float4& mm
     ) {
         #pragma unroll
         for (int i = 0; i < PRIMS; ++i) {
-            float2 us = NQB::g1g2_to_us(g1[i], g2[i]);
+            float2 us = NQB::g1g2_to_us(g1_to_u[i], g2_to_ls[i]);
+            g1_to_u[i] = us.x;
+            g2_to_ls[i] = us.y;
             mm.x = fminf(mm.x, us.x);
             mm.y = fmaxf(mm.y, us.x);
             mm.z = fminf(mm.z, us.y);
@@ -139,14 +175,14 @@ struct _NonShQ {
         }
     }
 
-    __device__ static inline void encode(
+    __device__ static inline void encode_us(
         uint8_t* __restrict__ packed, int64_t gid,
-        const float* __restrict__ g1, const float* __restrict__ g2, float4 mm
+        const float* __restrict__ u_vals, const float* __restrict__ ls_vals, float4 mm
     ) {
         int64_t base = (int64_t)PRIMS * gid;
         #pragma unroll
         for (int i = 0; i < PRIMS; ++i) {
-            NQB::encode_g1g2(packed, base + i, g1[i], g2[i], mm);
+            NQB::encode_us(packed, base + i, u_vals[i], ls_vals[i], mm);
         }
     }
 };
@@ -374,42 +410,58 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
         }
     }
 
-    static constexpr int kNumPerSplatLosses = 5;
-    FixedArray<float, kNumPerSplatLosses> v_losses = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    float3 v_scale_t = make_float3(0.0f);
-    float4 v_quat_t = make_float4(0.0f);
-    float v_opac_t = 0.0f;
-    SlangPerSplatLosses::per_splat_losses_bwd(
-        splat_world.scale, splat_world.opacity, splat_world.quat,
-        v_losses,
-        &v_scale_t, &v_opac_t, &v_quat_t,
-        mcmc_opacity_reg_weight,
-        mcmc_scale_reg_weight,
-        max_gauss_ratio,
-        scale_regularization_weight,
-        erank_reg_weight,
-        erank_reg_weight_s3,
-        quat_norm_reg_weight,
-        surfel
-    );
-    if (regularize) {
+    if (inside && regularize) {
+        static constexpr int kNumPerSplatLosses = 5;
+        FixedArray<float, kNumPerSplatLosses> v_losses = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        float3 v_scale_t = make_float3(0.0f);
+        float4 v_quat_t = make_float4(0.0f);
+        float v_opac_t = 0.0f;
+        SlangPerSplatLosses::per_splat_losses_bwd(
+            splat_world.scale, splat_world.opacity, splat_world.quat,
+            v_losses,
+            &v_scale_t, &v_opac_t, &v_quat_t,
+            mcmc_opacity_reg_weight,
+            mcmc_scale_reg_weight,
+            max_gauss_ratio,
+            scale_regularization_weight,
+            erank_reg_weight,
+            erank_reg_weight_s3,
+            quat_norm_reg_weight,
+            surfel
+        );
         v_splat_world.scale += v_scale_t;
         v_splat_world.quat += v_quat_t;
         v_splat_world.opacity += v_opac_t;
     }
-    v_splat_world.features_dc += dc_reg_weight *
-            fmaxf(splat_world.features_dc - make_float3(0.5f / 0.28209479177387814f), 0.0f) +
-        (dc_reg_weight + sh_reg_weight) *
-            fminf(splat_world.features_dc + make_float3(0.5f / 0.28209479177387814f), 0.0f);
+    if (inside) {
+        v_splat_world.features_dc += dc_reg_weight *
+                fmaxf(splat_world.features_dc - make_float3(0.5f / 0.28209479177387814f), 0.0f) +
+            (dc_reg_weight + sh_reg_weight) *
+                fminf(splat_world.features_dc + make_float3(0.5f / 0.28209479177387814f), 0.0f);
+    }
 
     // optimizer for mean/quat/scale
 
     static constexpr float eps = 1e-15f;
     static constexpr float beta1 = 0.9f;
     static constexpr float beta2 = 0.999f;
-    float step = inside ? (float)(steps != nullptr ? steps[gid] : scalar_step) : 0;
-    float inv_bias_correction1 = 1.0f / (1.0f - powf(beta1, step));
-    float inv_bias_correction2 = 1.0f / (1.0f - powf(beta2, step));
+    const int32_t step_i = inside ? (steps != nullptr ? steps[gid] : scalar_step) : scalar_step;
+    const int32_t step_w0 = __shfl_sync(0xffffffffu, step_i, 0);
+    float inv_bias_correction1, inv_bias_correction2;
+    if (__all_sync(0xffffffffu, step_i == step_w0)) {
+        float bc1 = 0.0f, bc2 = 0.0f;
+        if ((threadIdx.x & 31u) == 0u) {
+            const float sf = (float)step_w0;
+            bc1 = 1.0f / (1.0f - powf(beta1, sf));
+            bc2 = 1.0f / (1.0f - powf(beta2, sf));
+        }
+        inv_bias_correction1 = __shfl_sync(0xffffffffu, bc1, 0);
+        inv_bias_correction2 = __shfl_sync(0xffffffffu, bc2, 0);
+    } else {
+        const float sf = inside ? (float)step_i : 0.0f;
+        inv_bias_correction1 = 1.0f / (1.0f - powf(beta1, sf));
+        inv_bias_correction2 = 1.0f / (1.0f - powf(beta2, sf));
+    }
 
     // Hoisted per-thread state for non-SH Adam-state quantization. When
     // non_sh.enabled, each attribute update below decodes old (g1, g2) from
@@ -459,7 +511,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
             if (non_sh.enabled) {
                 nq_g1_scale = g1_scale;
                 nq_g2_scale = g2_scale;
-                _NonShQ<3>::accumulate((float*)&g1_scale, (float*)&g2_scale, nq_mm_scale);
+                _NonShQ<3>::accumulate_save((float*)&nq_g1_scale, (float*)&nq_g2_scale, nq_mm_scale);
             } else {
                 g1_splats_world.scales(gid) = g1_scale;
                 g2_splats_world.scales(gid) = g2_scale;
@@ -495,7 +547,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
             if (non_sh.enabled) {
                 nq_g1_quat = g1_quat;
                 nq_g2_quat = g2_quat;
-                _NonShQ<4>::accumulate((float*)&g1_quat, (float*)&g2_quat, nq_mm_quat);
+                _NonShQ<4>::accumulate_save((float*)&nq_g1_quat, (float*)&nq_g2_quat, nq_mm_quat);
             } else {
                 g1_splats_world.quats(gid) = g1_quat;
                 g2_splats_world.quats(gid) = g2_quat;
@@ -529,7 +581,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
             if (non_sh.enabled) {
                 nq_g1_opac = g1_opac;
                 nq_g2_opac = g2_opac;
-                _NonShQ<1>::accumulate(&g1_opac, &g2_opac, nq_mm_opac);
+                _NonShQ<1>::accumulate_save(&nq_g1_opac, &nq_g2_opac, nq_mm_opac);
             } else {
                 g1_splats_world.opacities(gid) = g1_opac;
                 g2_splats_world.opacities(gid) = g2_opac;
@@ -585,7 +637,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
             if (non_sh.enabled) {
                 nq_g1_mean = g1_mean;
                 nq_g2_mean = g2_mean;
-                _NonShQ<3>::accumulate((float*)&g1_mean, (float*)&g2_mean, nq_mm_mean);
+                _NonShQ<3>::accumulate_save((float*)&nq_g1_mean, (float*)&nq_g2_mean, nq_mm_mean);
             } else {
                 g1_splats_world.means(gid) = g1_mean;
                 g2_splats_world.means(gid) = g2_mean;
@@ -664,7 +716,7 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
             if (non_sh.enabled) {
                 nq_g1_dc = g1_feature_dc;
                 nq_g2_dc = g2_feature_dc;
-                _NonShQ<3>::accumulate((float*)&g1_feature_dc, (float*)&g2_feature_dc, nq_mm_dc);
+                _NonShQ<3>::accumulate_save((float*)&nq_g1_dc, (float*)&nq_g2_dc, nq_mm_dc);
             } else {
                 g1_splats_world.features_dc(gid) = g1_feature_dc;
                 g2_splats_world.features_dc(gid) = g2_feature_dc;
@@ -681,22 +733,21 @@ __global__ void fused_projection_bwd_optimizer_3dgs_kernel
     // outside-thread sentinel mm passes through min/max unchanged.
     if constexpr (NON_SH_QUANT) {
         if (non_sh.enabled) {
-            nq_mm_scale = _block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_scale);
-            if (threadIdx.x == 0) non_sh.scales_bounds[blockIdx.x] = nq_mm_scale;
-            nq_mm_quat = _block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_quat);
-            if (threadIdx.x == 0) non_sh.quats_bounds[blockIdx.x] = nq_mm_quat;
-            nq_mm_opac = _block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_opac);
-            if (threadIdx.x == 0) non_sh.opacities_bounds[blockIdx.x] = nq_mm_opac;
-            nq_mm_mean = _block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_mean);
-            if (threadIdx.x == 0) non_sh.means_bounds[blockIdx.x] = nq_mm_mean;
-            nq_mm_dc = _block_reduce_minmax_f4<BLOCK_SIZE>(nq_mm_dc);
-            if (threadIdx.x == 0) non_sh.features_dc_bounds[blockIdx.x] = nq_mm_dc;
+            float4 nq_mms[5] = {nq_mm_scale, nq_mm_quat, nq_mm_opac, nq_mm_mean, nq_mm_dc};
+            _block_reduce_5x_minmax_f4<BLOCK_SIZE>(nq_mms);
+            if (threadIdx.x == 0) {
+                non_sh.scales_bounds[blockIdx.x] = nq_mms[0];
+                non_sh.quats_bounds[blockIdx.x] = nq_mms[1];
+                non_sh.opacities_bounds[blockIdx.x] = nq_mms[2];
+                non_sh.means_bounds[blockIdx.x] = nq_mms[3];
+                non_sh.features_dc_bounds[blockIdx.x] = nq_mms[4];
+            }
             if (inside) {
-                _NonShQ<3>::encode(non_sh.scales_packed,      gid, (float*)&nq_g1_scale, (float*)&nq_g2_scale, nq_mm_scale);
-                _NonShQ<4>::encode(non_sh.quats_packed,       gid, (float*)&nq_g1_quat,  (float*)&nq_g2_quat,  nq_mm_quat);
-                _NonShQ<1>::encode(non_sh.opacities_packed,   gid, &nq_g1_opac,          &nq_g2_opac,          nq_mm_opac);
-                _NonShQ<3>::encode(non_sh.means_packed,       gid, (float*)&nq_g1_mean,  (float*)&nq_g2_mean,  nq_mm_mean);
-                _NonShQ<3>::encode(non_sh.features_dc_packed, gid, (float*)&nq_g1_dc,    (float*)&nq_g2_dc,    nq_mm_dc);
+                _NonShQ<3>::encode_us(non_sh.scales_packed,      gid, (float*)&nq_g1_scale, (float*)&nq_g2_scale, nq_mms[0]);
+                _NonShQ<4>::encode_us(non_sh.quats_packed,       gid, (float*)&nq_g1_quat,  (float*)&nq_g2_quat,  nq_mms[1]);
+                _NonShQ<1>::encode_us(non_sh.opacities_packed,   gid, &nq_g1_opac,          &nq_g2_opac,          nq_mms[2]);
+                _NonShQ<3>::encode_us(non_sh.means_packed,       gid, (float*)&nq_g1_mean,  (float*)&nq_g2_mean,  nq_mms[3]);
+                _NonShQ<3>::encode_us(non_sh.features_dc_packed, gid, (float*)&nq_g1_dc,    (float*)&nq_g2_dc,    nq_mms[4]);
             }
         }
     }

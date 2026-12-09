@@ -12,6 +12,7 @@ constexpr float kSurfelLogScaleZ = -20.0f;
 
 template<int sh_degree>
 struct Vanilla2DGS : public Eval3DPrimitive<sh_degree, true> {
+    static constexpr bool kFastEval3D = false;
     static constexpr RenderOutputType pixelType = RenderOutputType::RGB_DN;
 
     using WorldBuffer = typename Eval3DPrimitive<sh_degree, true>::WorldBuffer;

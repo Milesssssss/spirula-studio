@@ -34,16 +34,11 @@ __global__ void projection_packed_mask_kernel(
     // parallelize over C * N.
     __shared__ uint32_t sh_bits[SS_PMASK_WORDS];
     const uint32_t tid = threadIdx.x;
-    if (tid < SS_PMASK_WORDS) sh_bits[tid] = 0u;
-    __syncthreads();
-
     const uint32_t idx = blockIdx.x * SS_PMASK_BLOCK + tid;
+    bool visible = false;
     if (idx < C * N) {
-        // GAUSSIAN-major, so the nnz list the prefix scan compacts comes out
-        // sorted by gaussian id and the backward passes need no sort of their own
-        // (see the note on projection_*_packed_forward).
-        const uint32_t gid = idx / C; // gaussian id
-        const uint32_t cid = idx % C; // camera id
+        const uint32_t gid = (C == 1u) ? idx : (idx / C);
+        const uint32_t cid = (C == 1u) ? 0u : (idx - gid * C);
 
         // Load camera
         viewmats += cid * 16;
@@ -72,15 +67,19 @@ __global__ void projection_packed_mask_kernel(
         aabb.y = fminf(fmaxf(aabb.y, 0.0f), (float)image_height);
         aabb.z = fminf(fmaxf(aabb.z, 0.0f), (float)image_width);
         aabb.w = fminf(fmaxf(aabb.w, 0.0f), (float)image_height);
-        if (aabb.z - aabb.x > 1e-3f && aabb.w - aabb.y > 1e-3f)
-            atomicOr(&sh_bits[tid >> 5], 1u << (tid & 31));
+        visible = (aabb.z - aabb.x > 1e-3f && aabb.w - aabb.y > 1e-3f);
+    }
+    const uint32_t wbits = __ballot_sync(0xffffffffu, visible);
+    if ((tid & 31u) == 0u) {
+        const uint32_t w = tid >> 5;
+        sh_bits[w] = wbits;
+        mask_bits[blockIdx.x * SS_PMASK_WORDS + w] = wbits;
     }
     __syncthreads();
 
-    if (tid < SS_PMASK_WORDS)
-        mask_bits[blockIdx.x * SS_PMASK_WORDS + tid] = sh_bits[tid];
     if (tid == 0) {
         int32_t n = 0;
+        #pragma unroll
         for (int k = 0; k < SS_PMASK_WORDS; ++k) n += __popc(sh_bits[k]);
         block_counts[blockIdx.x] = n;
     }
@@ -113,6 +112,10 @@ __global__ void projection_packed_fwd_kernel(
     const int64_t  sh_bounds_stride = 0
 ) {
     // parallelize over C * N.
+    const int32_t base_scan = blockIdx.x == 0 ? 0 : block_scan[blockIdx.x - 1];
+    if (block_scan[blockIdx.x] == base_scan)
+        return;
+
     __shared__ uint32_t sh_bits[SS_PMASK_WORDS];
     const uint32_t tid = threadIdx.x;
     if (tid < SS_PMASK_WORDS)
@@ -123,17 +126,14 @@ __global__ void projection_packed_fwd_kernel(
     if (!((word >> (tid & 31)) & 1u))
         return;
 
-    // Output slot = scanned count of the blocks before this one + the bits set
-    // below this thread inside it. Out-of-range lanes never set a bit, so the
-    // range test above is implicit.
-    int32_t out_idx = blockIdx.x == 0 ? 0 : block_scan[blockIdx.x - 1];
+    int32_t out_idx = base_scan;
     for (uint32_t k = 0; k < (tid >> 5); ++k)
         out_idx += __popc(sh_bits[k]);
     out_idx += __popc(word & ((1u << (tid & 31)) - 1u));
 
     const uint32_t idx = blockIdx.x * SS_PMASK_BLOCK + tid;
-    const uint32_t gid = idx / C; // gaussian id (see the mask kernel)
-    const uint32_t cid = idx % C; // camera id
+    const uint32_t gid = (C == 1u) ? idx : (idx / C);
+    const uint32_t cid = (C == 1u) ? 0u : (idx - gid * C);
 
     // Load camera
     viewmats += cid * 16;
@@ -179,8 +179,13 @@ __global__ void projection_packed_fwd_kernel(
     aabbs[out_idx] = aabb16_encode(aabb, image_width, image_height);
     sorting_depths[out_idx] = sorting_depth;
     splat_screen.store(splats_screen, out_idx);
-    if (radii != nullptr)
-        atomicMax(&radii[gid], radius);
+    if (radii != nullptr) {
+        if (C == 1u) {
+            if (radius > radii[gid]) radii[gid] = radius;
+        } else {
+            atomicMax(&radii[gid], radius);
+        }
+    }
 }
 
 

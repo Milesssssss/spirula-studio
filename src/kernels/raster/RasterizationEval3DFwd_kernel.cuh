@@ -179,10 +179,14 @@ __global__ void rasterize_to_pixels_fwd_kernel(
 #endif
 
     __shared__ typename SplatPrimitive::FragmentFwd splat_batch[TILE_AREA];
-    // whether the loaded gaussian's footprint reaches this micro-tile (uniform
-    // across the whole block, so skipping it is divergence-free)
-    __shared__ bool splat_hit[TILE_AREA];
+    // Bitmask of gaussians reaching this micro-tile; warp-balloted for zero-skip iteration.
+    constexpr uint32_t kHitWords = (TILE_AREA + WARP_SIZE - 1) / WARP_SIZE;
+    __shared__ uint32_t hit_mask[kHitWords];
     [[maybe_unused]] __shared__ float splat_score[output_score ? TILE_AREA : 1];
+#if IS_EVAL3D
+    constexpr bool kFast3DGUT = SplatPrimitive::kFastEval3D &&
+                                camera_model != CameraModelType::ORTHOGRAPHIC;
+#endif
 
     // collect and process batches of gaussians, one thread loads one gaussian
     for (uint32_t b = 0; b < num_batches; ++b) {
@@ -207,8 +211,16 @@ __global__ void rasterize_to_pixels_fwd_kernel(
                     mt_bx0, mt_by0, (float)TILE_SIZE_X) &&
                 !SlangProjectionUtils::slab_misses_box(
                     splat_sbuffer.scales(g), mt_centre, mt_half);
-            if (hit)
+            if (hit) {
                 splat_batch[tid].load(splat_wbuffer, splat_sbuffer, wi, g);
+                if constexpr (kFast3DGUT) {
+                    const float3 d_o = ray_o - splat_batch[tid].mean;
+                    const float3x3& M = splat_batch[tid].iscl_rot;
+                    splat_batch[tid].mean = {
+                        dot(M[0], d_o), dot(M[1], d_o), dot(M[2], d_o)
+                    };
+                }
+            }
         #else
             // 2D splatting: the fragment is just the screen data, so load it
             // (cheap) and cull from its own conic / opacity.
@@ -229,76 +241,89 @@ __global__ void rasterize_to_pixels_fwd_kernel(
                 }
             }
         }
-        splat_hit[tid] = hit;
+        const uint32_t wbits = __ballot_sync(0xffffffffu, hit);
+        if ((tid & 31u) == 0u) hit_mask[tid >> 5] = wbits;
 
         // wait for other threads to collect the gaussians in the batch
         block.sync();
 
-        // process gaussians in the current batch for this pixel
-        uint32_t batch_size = min((uint32_t)TILE_AREA, (uint32_t)(range_end - batch_start));
-        for (uint32_t t = 0; t < batch_size; ++t) {
-            if (!splat_hit[t])  // gaussian misses this micro-tile (uniform skip)
-                continue;
-            if (done)
-                continue;
-            typename SplatPrimitive::FragmentFwd splat = splat_batch[t];
-        #if IS_EVAL3D
-            float alpha = splat.evaluate_alpha(ray_o, ray_d);
-        #else
-            float alpha = splat.evaluate_alpha(px, py, kernel_cut);
-        #endif
-            if (alpha <= ALPHA_THRESHOLD)
-                continue;
+        if (done) continue;
 
-        #if IS_EVAL3D
-            const RenderOutput color = splat.evaluate_color(ray_o, ray_d);
-            if (color.depth <= 0.0f)
-                continue;
-        #else
-            const RenderOutput color = splat.evaluate_color(px, py);
-        #endif
-
-            const float next_T = T * (1.0f - alpha);
-
-            // median depth: detect the (unique) post-T crossing of 1/2.
-            // Done before the 1e-4 early-out so a splat that drops T past 1/2
-            // in one step is still captured. z is interpolated in ln(T).
-            if constexpr (output_median) {
-                if (median_prev_T >= 0.5f && next_T < 0.5f) {
-                    float a = __logf(median_prev_T);
-                    float b = __logf(next_T);
-                    float c = -0.6931471805599453f;  // ln(1/2)
-                    float d = b - a;
-                    float f = (fabsf(d) > 1e-20f) ? (c - a) / d : 0.0f;
-                    median_depth = median_prev_z + (color.depth - median_prev_z) * f;
+        // process only surviving gaussians in the current batch via bitmask
+        #pragma unroll
+        for (uint32_t hw = 0; hw < kHitWords; ++hw) {
+            uint32_t bits = hit_mask[hw];
+            while (bits != 0u) {
+                const uint32_t lane = (uint32_t)__ffs((int)bits) - 1u;
+                bits &= bits - 1u;
+                const uint32_t t = (hw << 5) + lane;
+                if (done) break;
+                typename SplatPrimitive::FragmentFwd splat = splat_batch[t];
+                float alpha;
+                RenderOutput color;
+            #if IS_EVAL3D
+                if constexpr (kFast3DGUT) {
+                    const float3 gro = splat.mean;
+                    const float3 grd = {
+                        dot(splat.iscl_rot[0], ray_d),
+                        dot(splat.iscl_rot[1], ray_d),
+                        dot(splat.iscl_rot[2], ray_d)
+                    };
+                    const float inv_grd2 = 1.0f / dot(grd, grd);
+                    const float3 gcrod = cross(grd, gro);
+                    alpha = splat.opacity * __expf(-0.5f * dot(gcrod, gcrod) * inv_grd2);
+                    if (alpha <= ALPHA_THRESHOLD)
+                        continue;
+                    const float depth = -dot(gro, grd) * inv_grd2;
+                    if (depth <= 0.0f)
+                        continue;
+                    color = { splat.rgb, depth, make_float3(0.0f, 0.0f, 0.0f) };
+                } else {
+                    alpha = splat.evaluate_alpha(ray_o, ray_d);
+                    if (alpha <= ALPHA_THRESHOLD)
+                        continue;
+                    color = splat.evaluate_color(ray_o, ray_d);
+                    if (color.depth <= 0.0f)
+                        continue;
                 }
-                median_prev_T = next_T;
-                median_prev_z = color.depth;
+            #else
+                alpha = splat.evaluate_alpha(px, py, kernel_cut);
+                if (alpha <= ALPHA_THRESHOLD)
+                    continue;
+                color = splat.evaluate_color(px, py);
+            #endif
+
+                const float next_T = T * (1.0f - alpha);
+
+                // median depth: detect the (unique) post-T crossing of 1/2.
+                if constexpr (output_median) {
+                    if (median_prev_T >= 0.5f && next_T < 0.5f) {
+                        float a = __logf(median_prev_T);
+                        float b = __logf(next_T);
+                        float c = -0.6931471805599453f;  // ln(1/2)
+                        float d = b - a;
+                        float f = (fabsf(d) > 1e-20f) ? (c - a) / d : 0.0f;
+                        median_depth = median_prev_z + (color.depth - median_prev_z) * f;
+                    }
+                    median_prev_T = next_T;
+                    median_prev_z = color.depth;
+                }
+
+                if (next_T > 1e-4f) {
+                    const float vis = alpha * T;
+                    RenderOutput acc = color;
+                    if constexpr (dist_has_depth(dist_type))
+                        acc.depth = __logf(fmaxf(color.depth, DEPTH_DIST_EPS));
+                    if constexpr (dist_any(dist_type))
+                        pix2_out += acc * acc * vis;
+                    pix_out += acc * vis;
+                    if constexpr (output_score)
+                        pix_score += vis * splat_score[t];
+                    cur_idx = batch_start + t;
+                    T = next_T;
+                } else done = true;
             }
-
-            if (next_T > 1e-4f) {
-                const float vis = alpha * T;
-                // Depth distortion operates in log space: the depth channel is
-                // accumulated as ln(z) (rgb/normal unchanged), so C = pix_out and
-                // S = pix2_out are the log-depth moments. The rendered ray depth
-                // is recovered as exp(expected log depth) after the loop, so no
-                // extra global buffer is needed.
-                RenderOutput acc = color;
-                if constexpr (dist_has_depth(dist_type))
-                    acc.depth = __logf(fmaxf(color.depth, DEPTH_DIST_EPS));
-                // Distortion uses the closed form D = W*S - C^2 (computed once
-                // after the loop), so here we only accumulate the second moment
-                // S; the per-splat distortion increment is no longer needed.
-                if constexpr (dist_any(dist_type))
-                    pix2_out += acc * acc * vis;
-                pix_out += acc * vis;
-                if constexpr (output_score)
-                    pix_score += vis * splat_score[t];
-                cur_idx = batch_start + t;
-                T = next_T;
-            } else done = true;
-
-        }  // for (uint32_t t = 0; t < batch_size; ++t)
+        }
     }
 
     if (i < image_height && j < image_width) {

@@ -37,6 +37,7 @@ template<> struct _DynamicColorSpec<true> { ColorSpec color; };
 // ColorSpec at run time (row_to_color_* exports); docs/notes/spherical-beta.md.
 template<int _sh_degree>
 struct _BasePrimitive3DGS {
+    static constexpr bool kFastEval3D = false;
     class WorldBuffer;
     class ScreenBuffer;
 

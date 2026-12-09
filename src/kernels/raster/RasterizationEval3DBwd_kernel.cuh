@@ -445,28 +445,50 @@ __global__ void rasterize_to_pixels_bwd_kernel(
         // thread 0 owns the back-most survivor of the batch (surv is back-to-front)
         const int32_t splat_idx = active ? surv[surv_pos] : (range_start - 1);
 
-        // load splats
-        typename SplatPrimitive::FragmentBwd splat;
-        uint32_t splat_wid, splat_sid;
+        // load splats (3DGUT fast path precomputes gro and reloads quat/scale on writeback)
+    #if IS_EVAL3D
+        constexpr bool kFast3DGUT = SplatPrimitive::kFastEval3D &&
+                                    camera_model != CameraModelType::ORTHOGRAPHIC;
+        [[maybe_unused]] typename SplatPrimitive::FragmentFwd fast_splat;
+        [[maybe_unused]] float3 fast_d_o = make_float3(0.0f, 0.0f, 0.0f);
+        [[maybe_unused]] float3 fast_gro = make_float3(0.0f, 0.0f, 0.0f);
+        [[maybe_unused]] float3 fast_sum_v_gro = make_float3(0.0f, 0.0f, 0.0f);
+        [[maybe_unused]] float3x3 fast_v_M = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        [[maybe_unused]] float fast_v_opac = 0.0f;
+        [[maybe_unused]] float3 fast_v_rgb = make_float3(0.0f, 0.0f, 0.0f);
+    #else
+        constexpr bool kFast3DGUT = false;
+    #endif
+
+        [[maybe_unused]] typename SplatPrimitive::FragmentBwd splat;
+        uint32_t splat_wid = 0, splat_sid = 0;
         if (active) {
             splat_sid = flatten_ids[splat_idx]; // flatten index in [I * N] or [nnz]
             splat_wid = gaussian_ids ? gaussian_ids[splat_sid] : splat_sid % N;
-            splat.load(splat_wbuffer, splat_sbuffer, splat_wid, splat_sid);
+            if constexpr (kFast3DGUT) {
+            #if IS_EVAL3D
+                fast_splat.load(splat_wbuffer, splat_sbuffer, splat_wid, splat_sid);
+                fast_d_o = ray_o - fast_splat.mean;
+                fast_gro = {
+                    dot(fast_splat.iscl_rot[0], fast_d_o),
+                    dot(fast_splat.iscl_rot[1], fast_d_o),
+                    dot(fast_splat.iscl_rot[2], fast_d_o)
+                };
+            #endif
+            } else {
+                splat.load(splat_wbuffer, splat_sbuffer, splat_wid, splat_sid);
+            }
         }
 
         // accumulate gradient
-        typename SplatPrimitive::FragmentBwd v_splat = SplatPrimitive::FragmentBwd::zero(splat);
+        [[maybe_unused]] typename SplatPrimitive::FragmentBwd v_splat;
+        if constexpr (!kFast3DGUT)
+            v_splat = SplatPrimitive::FragmentBwd::zero(splat);
         [[maybe_unused]] float accum_weight = 0.0f;
         [[maybe_unused]] float accum_weight_den = 0.0f;
         float max_weight = 0.0f;
-        // A survivor overlaps the sub-tile but often clears no pixel's alpha
-        // threshold; its gradient is then all zeros and the ~12 atomics that
-        // write it are pure cost.
         bool touched = false;
 
-        // at t=0, thread 0 (back-most survivor) undoes pixel 0; at t=1 it undoes
-        // pixel 1 while thread 1 undoes pixel 0; etc. -> each pixel sees survivors
-        // strictly back-to-front, continuous across batches and segments.
         for (int t = 0; t < splat_batch_size + n_active - 1; ++t,
                 (SPLAT_BATCH_SIZE_CONST <= WARP_SIZE ? __syncwarp() : __syncthreads())
         ) {
@@ -487,24 +509,46 @@ __global__ void rasterize_to_pixels_bwd_kernel(
             const float py = (float)pix_global_y + 0.5f;
         #endif
 
-            // evaluate alpha and early skip
+            float alpha;
+            RenderOutput color;
         #if IS_EVAL3D
+            [[maybe_unused]] float3 fast_grd = make_float3(0.0f, 0.0f, 0.0f);
+            [[maybe_unused]] float3 fast_gcrod = make_float3(0.0f, 0.0f, 0.0f);
+            [[maybe_unused]] float fast_inv_grd2 = 0.0f, fast_c2 = 0.0f, fast_val = 0.0f;
             float3 ray_d = {ray_d_pix_bin_final.x, ray_d_pix_bin_final.y, ray_d_pix_bin_final.z};
-            float alpha = splat.evaluate_alpha(ray_o, ray_d);
-            if (alpha <= ALPHA_THRESHOLD || dot(ray_d, ray_d) == 0.0f)
-                continue;
+            if constexpr (kFast3DGUT) {
+                fast_grd = {
+                    dot(fast_splat.iscl_rot[0], ray_d),
+                    dot(fast_splat.iscl_rot[1], ray_d),
+                    dot(fast_splat.iscl_rot[2], ray_d)
+                };
+                const float grd2 = dot(fast_grd, fast_grd);
+                if (grd2 == 0.0f)
+                    continue;
+                fast_inv_grd2 = 1.0f / grd2;
+                fast_gcrod = cross(fast_grd, fast_gro);
+                fast_c2 = dot(fast_gcrod, fast_gcrod);
+                fast_val = __expf(-0.5f * fast_c2 * fast_inv_grd2);
+                alpha = fast_splat.opacity * fast_val;
+                if (alpha <= ALPHA_THRESHOLD)
+                    continue;
+                const float depth = -dot(fast_gro, fast_grd) * fast_inv_grd2;
+                if (depth <= 0.0f)
+                    continue;
+                color = { fast_splat.rgb, depth, make_float3(0.0f, 0.0f, 0.0f) };
+            } else {
+                alpha = splat.evaluate_alpha(ray_o, ray_d);
+                if (alpha <= ALPHA_THRESHOLD || dot(ray_d, ray_d) == 0.0f)
+                    continue;
+                color = splat.evaluate_color(ray_o, ray_d);
+                if (color.depth <= 0.0f)
+                    continue;
+            }
         #else
-            float alpha = splat.evaluate_alpha(px, py, kernel_cut);
+            alpha = splat.evaluate_alpha(px, py, kernel_cut);
             if (alpha <= ALPHA_THRESHOLD)
                 continue;
-        #endif
-
-        #if IS_EVAL3D
-            RenderOutput color = splat.evaluate_color(ray_o, ray_d);
-            if (color.depth <= 0.0f)
-                continue;
-        #else
-            RenderOutput color = splat.evaluate_color(px, py);
+            color = splat.evaluate_color(px, py);
         #endif
             touched = true;
 
@@ -617,16 +661,40 @@ __global__ void rasterize_to_pixels_bwd_kernel(
 
             // backward diff splat
         #if IS_EVAL3D
-            float3 v_ray_o_splat = make_float3(0), v_ray_d_splat = make_float3(0);
-        #endif
-            {
-            #if IS_EVAL3D
+            if constexpr (kFast3DGUT) {
+                fast_v_opac += v_alpha * fast_val;
+                fast_v_rgb += v_color.rgb;
+                const float s = v_alpha * alpha * fast_inv_grd2;
+                const float3 v_gcrod = fast_gcrod * (-s);
+                float3 v_gro = cross(v_gcrod, fast_grd);
+                float3 v_grd = cross(fast_gro, v_gcrod) + fast_grd * (s * fast_c2 * fast_inv_grd2);
+                if (v_color.depth != 0.0f) {
+                    const float vd = v_color.depth * fast_inv_grd2;
+                    v_gro += fast_grd * (-vd);
+                    v_grd += fast_gro * (-vd) + fast_grd * (-2.0f * vd * color.depth);
+                }
+                fast_sum_v_gro += v_gro;
+                fast_v_M[0] += ray_d * v_grd.x;
+                fast_v_M[1] += ray_d * v_grd.y;
+                fast_v_M[2] += ray_d * v_grd.z;
+                if constexpr (output_viewmat_grad) {
+                    const float3 v_rd = fast_splat.iscl_rot[0] * v_grd.x +
+                                        fast_splat.iscl_rot[1] * v_grd.y +
+                                        fast_splat.iscl_rot[2] * v_grd.z;
+                    shared_v_ray_d[pix_id] += v_rd;
+                }
+            } else {
+                float3 v_ray_o_splat = make_float3(0), v_ray_d_splat = make_float3(0);
                 splat.evaluate_vjp(ray_o, ray_d, v_alpha, v_color, v_splat, v_ray_o_splat, v_ray_d_splat);
-            #else
-                splat.evaluate_alpha_vjp(px, py, v_alpha, v_splat, kernel_cut);
-                splat.evaluate_color_vjp(px, py, v_color, v_splat);
-            #endif
+                if constexpr (output_viewmat_grad) {
+                    total_v_ray_o += v_ray_o_splat;
+                    shared_v_ray_d[pix_id] += v_ray_d_splat;
+                }
             }
+        #else
+            splat.evaluate_alpha_vjp(px, py, v_alpha, v_splat, kernel_cut);
+            splat.evaluate_color_vjp(px, py, v_color, v_splat);
+        #endif
 
             if (o_max_weight != nullptr)
                 max_weight = fmaxf(max_weight, alpha * T0);
@@ -641,13 +709,6 @@ __global__ void rasterize_to_pixels_bwd_kernel(
                 }
             }
 
-        #if IS_EVAL3D
-            if (output_viewmat_grad) {
-                total_v_ray_o += v_ray_o_splat;
-                shared_v_ray_d[pix_id] += v_ray_d_splat;
-            }
-        #endif
-
             // update pixel states
             pix_Ts_with_grad[pix_id] = { T0, v_T0 };
             // v_pix_colors remains the same
@@ -656,7 +717,31 @@ __global__ void rasterize_to_pixels_bwd_kernel(
 
         // accumulate gradient (only survivors reach here)
         if (active && touched) {
-            v_splat.atomicStore(v_splat_wbuffer, v_splat_sbuffer, splat_wid, splat_sid);
+            if constexpr (kFast3DGUT) {
+            #if IS_EVAL3D
+                fast_v_M[0] += fast_d_o * fast_sum_v_gro.x;
+                fast_v_M[1] += fast_d_o * fast_sum_v_gro.y;
+                fast_v_M[2] += fast_d_o * fast_sum_v_gro.z;
+                const float3 v_ro = fast_splat.iscl_rot[0] * fast_sum_v_gro.x +
+                                    fast_splat.iscl_rot[1] * fast_sum_v_gro.y +
+                                    fast_splat.iscl_rot[2] * fast_sum_v_gro.z;
+                if constexpr (output_viewmat_grad)
+                    total_v_ray_o += v_ro;
+                float4 v_quat; float3 v_scale;
+                SlangProjectionUtils::compute_3dgut_iscl_rot_vjp(
+                    splat_wbuffer.quats(splat_wid), splat_wbuffer.scales(splat_wid),
+                    fast_v_M, &v_quat, &v_scale);
+                if (&v_splat_wbuffer.means(0)) atomicAddFVec(&v_splat_wbuffer.means(splat_wid), -v_ro);
+                if (&v_splat_wbuffer.quats(0)) atomicAddFVec(&v_splat_wbuffer.quats(splat_wid), v_quat);
+                if (&v_splat_wbuffer.scales(0)) atomicAddFVec(&v_splat_wbuffer.scales(splat_wid), v_scale);
+                if (v_splat_sbuffer.allocated()) {
+                    atomicAddFVec(&v_splat_sbuffer.opacities(splat_sid), fast_v_opac);
+                    atomicAddFVec(&v_splat_sbuffer.colors(splat_sid), fast_v_rgb);
+                }
+            #endif
+            } else {
+                v_splat.atomicStore(v_splat_wbuffer, v_splat_sbuffer, splat_wid, splat_sid);
+            }
             if constexpr (output_accum_weight) {
                 if constexpr (accum_mode == DensifyAccumMode::Max) {
                     atomicMax(o_accum_weight + splat_wid, accum_weight);
