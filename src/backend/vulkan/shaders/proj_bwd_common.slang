@@ -165,7 +165,7 @@ void pb_color_vjp<D : ICameraDistortion>(PbSplat s, PbCamera<D> c,
 
 [ForceInline]
 void pb_add1(float* dst, float v) {
-    atomic_add_f32(dst, isfinite(v) ? v : 0.0f);
+    if (v != 0.0f && isfinite(v)) atomic_add_f32(dst, v);
 }
 [ForceInline]
 void pb_add3(float* dst, float3 v) {

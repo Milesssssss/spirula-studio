@@ -100,7 +100,6 @@ bool dispatch_budgeted(Stream stream, const char* entry_name,
         const double t = rate > 0 ? per_slice * count / rate : 0.0;
         if (!sample && s->open_seconds > 0 && s->open_seconds + t > target)
             stream_flush(s);
-        const Clock::time_point t0 = Clock::now();
         bool ok;
         if (count == n) {
             ok = dispatch(stream, entry_name, spec, groups_x, groups_y,
@@ -119,6 +118,8 @@ bool dispatch_budgeted(Stream stream, const char* entry_name,
             s->open_seconds += t;
             continue;
         }
+        // Start timing after dispatch() so cold pipeline compilation does not poison the rate.
+        const Clock::time_point t0 = Clock::now();
         if (!ctx.wait(stream_flush(s))) return false;
         const double w = per_slice * count;
         const double sec =

@@ -44,46 +44,50 @@ struct BinTile {
     return t;
 }
 
-// Find x_min / x_max of an ellipse (centered at origin, x^T inv_cov x = 1)
-// clipped to y0 < y <= y1. Port of IntersectTile.cu ellipse_range_bound.
-float2 ellipse_range_bound(float3 inv_cov, float y0, float y1) {
-    float a = inv_cov.x, b = inv_cov.y, c = inv_cov.z;
-    float ym = -b / c * sqrt(c / (a * c - b * b));
+// Precomputed row/column-invariant ellipse sweep state (hoists sqrt + divides
+// out of the per-row/col sweep loops in both count and write passes).
+struct EllipseSweep {
+    float a, b, c;
+    float ym, inv_a;
+    float hy, slope, w2, inv_cz;
+};
 
-    float v0 = clamp(-ym, y0, y1);
-    float v1 = clamp(ym, y0, y1);
-
-    float bv0 = -b * v0, bv1 = -b * v1;
-
-    float inv_a = 1.0f / a;
-    float x0 = inv_a * (bv0 - sqrt(bv0 * bv0 - a * (c * v0 * v0 - 1.f)));
-    float x1 = inv_a * (bv1 + sqrt(bv1 * bv1 - a * (c * v1 * v1 - 1.f)));
-
-    return float2(x0, x1);
-}
-
-// ellipse_range_bound from the covariance (xx, xy, yy) of x^T cov^-1 x = 1: its
-// inverse loses the tips of a thin ellipse to rounding, and whole tile rows with
-// them. Empty where the rows miss the ellipse.
-float2 ellipse_range_bound_cov(float3 cov, float y0, float y1) {
-    float hy = sqrt(cov.z);
-    if (y0 > hy || y1 < -hy)
-        return float2(1e9f, -1e9f);
-    // The rightmost point is at height ym, the leftmost at -ym.
-    float ym = cov.y / sqrt(cov.x);
-    float v0 = clamp(clamp(-ym, y0, y1), -hy, hy);
-    float v1 = clamp(clamp(ym, y0, y1), -hy, hy);
-    float slope = cov.y / cov.z;
-    float w2 = max(cov.x - cov.y * slope, 0.0f);
-    return float2(slope * v0 - sqrt(max(w2 * (1.0f - v0 * v0 / cov.z), 0.0f)),
-                  slope * v1 + sqrt(max(w2 * (1.0f - v1 * v1 / cov.z), 0.0f)));
+[ForceInline]
+EllipseSweep ellipse_sweep_prep(float3 m, bool by_cov) {
+    EllipseSweep es;
+    es.a = m.x; es.b = m.y; es.c = m.z;
+    if (by_cov) {
+        es.hy = sqrt(m.z);
+        es.ym = m.y / sqrt(m.x);
+        es.inv_cz = 1.0f / m.z;
+        es.slope = m.y * es.inv_cz;
+        es.w2 = max(m.x - m.y * es.slope, 0.0f);
+        es.inv_a = 0.0f;
+    } else {
+        es.ym = -m.y / m.z * sqrt(m.z / (m.x * m.z - m.y * m.y));
+        es.inv_a = 1.0f / m.x;
+        es.hy = 0.0f; es.slope = 0.0f; es.w2 = 0.0f; es.inv_cz = 0.0f;
+    }
+    return es;
 }
 
 [ForceInline]
-float2 ellipse_range(float3 m, float y0, float y1, bool by_cov) {
-    if (by_cov)
-        return ellipse_range_bound_cov(m, y0, y1);
-    return ellipse_range_bound(m, y0, y1);
+float2 ellipse_sweep_eval(EllipseSweep es, float y0, float y1, bool by_cov) {
+    if (by_cov) {
+        if (y0 > es.hy || y1 < -es.hy)
+            return float2(1e9f, -1e9f);
+        float v0 = clamp(clamp(-es.ym, y0, y1), -es.hy, es.hy);
+        float v1 = clamp(clamp(es.ym, y0, y1), -es.hy, es.hy);
+        return float2(
+            es.slope * v0 - sqrt(max(es.w2 * (1.0f - v0 * v0 * es.inv_cz), 0.0f)),
+            es.slope * v1 + sqrt(max(es.w2 * (1.0f - v1 * v1 * es.inv_cz), 0.0f)));
+    }
+    float v0 = clamp(-es.ym, y0, y1);
+    float v1 = clamp(es.ym, y0, y1);
+    float bv0 = -es.b * v0, bv1 = -es.b * v1;
+    float x0 = es.inv_a * (bv0 - sqrt(bv0 * bv0 - es.a * (es.c * v0 * v0 - 1.f)));
+    float x1 = es.inv_a * (bv1 + sqrt(bv1 * bv1 - es.a * (es.c * v1 * v1 - 1.f)));
+    return float2(x0, x1);
 }
 
 // Count grid cells overlapping an ellipse: inv_cov, or its covariance (by_cov).
@@ -96,10 +100,11 @@ int count_ellipse_grid_overlaps(
     int n_tiles = 0;
 
     if (by_rows) {
+        EllipseSweep es = ellipse_sweep_prep(inv_cov, by_cov);
         for (int y = grid_ymin; y < grid_ymax; y++) {
             float y0 = y * t.y - xy.y;
             float y1 = y0 + t.y;
-            float2 bound = ellipse_range(inv_cov, y0, y1, by_cov);
+            float2 bound = ellipse_sweep_eval(es, y0, y1, by_cov);
             int x0 = int(floor((bound.x + xy.x) * t.inv_x));
             int x1 = int(ceil((bound.y + xy.x) * t.inv_x));
             x0 = clamp(x0, grid_xmin, grid_xmax);
@@ -113,11 +118,12 @@ int count_ellipse_grid_overlaps(
             }
         }
     } else {
-        inv_cov = float3(inv_cov.z, inv_cov.y, inv_cov.x);
+        EllipseSweep es =
+            ellipse_sweep_prep(float3(inv_cov.z, inv_cov.y, inv_cov.x), by_cov);
         for (int x = grid_xmin; x < grid_xmax; x++) {
             float x0 = x * t.x - xy.x;
             float x1 = x0 + t.x;
-            float2 bound = ellipse_range(inv_cov, x0, x1, by_cov);
+            float2 bound = ellipse_sweep_eval(es, x0, x1, by_cov);
             int y0 = int(floor((bound.x + xy.y) * t.inv_y));
             int y1 = int(ceil((bound.y + xy.y) * t.inv_y));
             y0 = clamp(y0, grid_ymin, grid_ymax);
@@ -519,10 +525,9 @@ void intersect_tile_count(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         p.tiles_per_splat[idx] = n;
     }
 
-    // The int32 scan downstream cannot report a total it has already wrapped
-    // through, so carry the exact 64-bit sum out in two words. A workgroup
-    // holds at most 256 * (tile grid) tiles, which stays inside uint32.
-    if (n > 0) InterlockedAdd(_isect_wg_total, uint(n));
+    // Wave-reduce before updating the WG counter to cut shared atomic contention.
+    uint wsum = WaveActiveSum(uint(max(n, 0)));
+    if (WaveIsFirstLane() && wsum != 0u) InterlockedAdd(_isect_wg_total, wsum);
     GroupMemoryBarrierWithGroupSync();
     if (tid == 0 && _isect_wg_total != 0u) {
         uint prev;
@@ -627,6 +632,7 @@ void intersect_tile_write(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     gindex_t cur_idx =
         (idx == 0) ? 0 : max(gindex_t(p.cum_tiles[idx - 1]), gindex_t(0));
     gindex_t max_idx = min(gindex_t(p.cum_tiles[idx]), gindex_t(p.n_isects));
+    if (cur_idx >= max_idx) return;
 
     uint2 aabb_q = p.aabb[idx];
     float4 aabb = aabb16_decode(aabb_q, p.image_width, p.image_height);
@@ -721,10 +727,11 @@ void intersect_tile_write(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         }
     } else if (sweep) {
         if (by_rows) {
+            EllipseSweep es = ellipse_sweep_prep(conic, kFootprint != 0);
             for (int y = int(tile_min.y); y < int(tile_max.y); y++) {
                 float y0 = y * bt.y - xy.y;
                 float y1 = y0 + bt.y;
-                float2 bound = ellipse_range(conic, y0, y1, kFootprint != 0);
+                float2 bound = ellipse_sweep_eval(es, y0, y1, kFootprint != 0);
                 int min_x = int(clamp(uint(floor((bound.x + xy.x) * bt.inv_x)),
                                       tile_min.x, tile_max.x));
                 int max_x = int(clamp(uint(ceil((bound.y + xy.x) * bt.inv_x)),
@@ -741,11 +748,12 @@ void intersect_tile_write(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 }
             }
         } else {
-            conic = float3(conic.z, conic.y, conic.x);
+            EllipseSweep es =
+                ellipse_sweep_prep(float3(conic.z, conic.y, conic.x), kFootprint != 0);
             for (int x = int(tile_min.x); x < int(tile_max.x); x++) {
                 float x0 = x * bt.x - xy.x;
                 float x1 = x0 + bt.x;
-                float2 bound = ellipse_range(conic, x0, x1, kFootprint != 0);
+                float2 bound = ellipse_sweep_eval(es, x0, x1, kFootprint != 0);
                 int min_y = int(clamp(uint(floor((bound.x + xy.y) * bt.inv_y)),
                                       tile_min.y, tile_max.y));
                 int max_y = int(clamp(uint(ceil((bound.y + xy.y) * bt.inv_y)),

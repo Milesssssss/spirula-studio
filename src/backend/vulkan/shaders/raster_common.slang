@@ -47,6 +47,29 @@ float kernel_reach(float opac, float cut) {
     return -log(ec + (1.0f - ec) * (ALPHA_THRESHOLD / opac));
 }
 
+// Precomputed exp(-cut) / 1/(1 - exp(-cut)) variants for inner raster loops.
+[ForceInline]
+float kernel_vis_precomp(float sigma, bool has_cut, float ec, float inv_ec,
+                         out float dvis) {
+    float vis = exp(-sigma);
+    dvis = vis;
+    if (has_cut) {
+        dvis = vis * inv_ec;
+        vis = max(vis - ec, 0.0f) * inv_ec;
+    }
+    return vis;
+}
+[ForceInline]
+float kernel_vis_precomp(float sigma, bool has_cut, float ec, float inv_ec) {
+    float dvis;
+    return kernel_vis_precomp(sigma, has_cut, ec, inv_ec, dvis);
+}
+[ForceInline]
+float kernel_reach_precomp(float opac, bool has_cut, float ec) {
+    if (!has_cut) return log(opac / ALPHA_THRESHOLD);
+    return -log(ec + (1.0f - ec) * (ALPHA_THRESHOLD / opac));
+}
+
 // Test whether the unit ellipse (x^T inv_cov x = 1, centered at origin)
 // overlaps an axis-aligned box [x0,x1]x[y0,y1]. Port of Common.cuh
 // ellipse_box_overlap_test.

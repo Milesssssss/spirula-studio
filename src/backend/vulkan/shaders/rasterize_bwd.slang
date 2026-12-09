@@ -55,7 +55,7 @@ bool _rb_finitef(float v) {
 
 [ForceInline]
 void _rb_atomic_add(float* addr, float v) {
-    if (_rb_finitef(v)) atomic_add_f32(addr, v);
+    if (v != 0.0f && _rb_finitef(v)) atomic_add_f32(addr, v);
 }
 
 // Spec-constant array bounds: a pipeline allocates only the groupshared its
@@ -89,8 +89,10 @@ groupshared float4 _rb_raybin[RB_BLOCK]; // 3dgut: (ray_d, bin as bits)
 groupshared float3 _rb_vrayd[RB_VMG_N];  // 3dgut viewmat grad per pixel
 groupshared int _rb_surv[SURV_CAP];      // flatten range index
 groupshared int _rb_ssid[SURV_CAP];      // flatten_ids[surv]
+groupshared float _rb_sreach[SURV_CAP];  // precomputed reach for compacted survivors
 groupshared uint _rb_wtot[RB_THREADS];   // per-wave compaction totals
 groupshared uint _rb_binmax;             // 1 + max last_id over the tile's pixels
+groupshared uint _rb_bbox[4];            // active pixel local [min_x, max_x, min_y, max_y]
 groupshared float _rb_red[RB_THREADS];   // viewmat-grad reduction scratch
 
 // state_flags: the render's depth and its gradient are bound (a render whose
@@ -101,8 +103,7 @@ static const uint kRbDistRgbFromDepth = 2u;
 static const uint kRbNormalBound = 4u;
 // Zero-gradient pixels still feed accum/max weight, so only compact without them.
 static const bool kRbCompact = kAccumWeight == 0 && kMaxWeight == 0;
-static const int RB_COORD_N = kRbCompact ? (int)RB_BLOCK : 1;
-groupshared uint _rb_coord[RB_COORD_N];  // 2d: compacted local pixel coord 0..63
+groupshared float2 _rb_pxy[RB_BLOCK];    // 2d: pre-decoded local pixel coords
 
 [ForceInline]
 void _rb_wave_compact(uint tid, bool keep, uint n_waves, uint wsize,
@@ -278,13 +279,16 @@ void _rb_load_normal_state(uint pix, bool inside, uint image_pix,
 }
 
 // Shared compositing adjoint for both primitive families; normal with kNormal.
+// PRE_LOG_DEPTH hoists log(max(depth, eps)) and 1/max(depth, eps) per 2D splat.
 [ForceInline]
-bool _rb_pixel_grad(int pix_id, float alpha, float4 color, float3 normal,
-                    out float v_alpha, out float4 v_color,
-                    out float3 v_normal) {
+bool _rb_pixel_grad<let PRE_LOG_DEPTH : bool>(
+    int pix_id, float alpha, float4 color, float pre_log_depth,
+    float pre_inv_depth, float3 normal, out float v_alpha, out float4 v_color,
+    out float3 v_normal, out float out_w) {
     float T1 = _rb_Tg[pix_id].x;
     float v_T1 = _rb_Tg[pix_id].y;
-    float ra = 1.0f / (1.0f - alpha);
+    float one_m_a = 1.0f - alpha;
+    float ra = 1.0f / one_m_a;
     float T0 = T1 * ra;
     float4 v_c = _rb_vpix[pix_id];
 #ifdef SS_RASTER_NODEPTH
@@ -319,18 +323,21 @@ bool _rb_pixel_grad(int pix_id, float alpha, float4 color, float3 normal,
     }
 
     float4 acc = color;
-    if (kDistType != 0) acc.w = log(max(color.w, DEPTH_DIST_EPS));
+    if (kDistType != 0)
+        acc.w = PRE_LOG_DEPTH ? pre_log_depth
+                              : log(max(color.w, DEPTH_DIST_EPS));
 
-    v_alpha = T0 * dot(acc, v_c) - v_T1 * T0;
-    v_color = v_c * (alpha * T0);
-    float v_T0 = alpha * dot(acc, v_c) + v_T1 * (1.0f - alpha);
+    float dcv = dot(acc, v_c);
+    float w = alpha * T0;
+    v_alpha = T0 * (dcv - v_T1);
+    v_color = v_c * w;
+    float v_T0 = alpha * dcv + v_T1 * one_m_a;
 
     if (kDistType != 0) {
         float4 v_dist = _rb_vdist[pix_id];
         float4 C = _rb_C[pix_id];
         float4 S = _rb_S[pix_id];
         float W = _rb_W[pix_id];
-        float w = alpha * T0;
         v_color += (acc * W - C) * v_dist * (2.0f * w);
         float g = dot(S + acc * acc * W - acc * C * 2.0f, v_dist);
         v_alpha += T0 * g;
@@ -342,12 +349,12 @@ bool _rb_pixel_grad(int pix_id, float alpha, float4 color, float3 normal,
         float3 v_n = _rb_vnrm[pix_id];
         float dn = dot(normal, v_n);
         v_alpha += T0 * dn;
-        v_normal = v_n * (alpha * T0);
+        v_normal = v_n * w;
         v_T0 += alpha * dn;
         if (kDistType >= 3) {
             float3 v_d = _rb_vdistn[pix_id];
             float W = _rb_W[pix_id];
-            v_normal += (normal * W - _rb_Cn[pix_id]) * v_d * (2.0f * alpha * T0);
+            v_normal += (normal * W - _rb_Cn[pix_id]) * v_d * (2.0f * w);
             float g = dot(_rb_Sn[pix_id] + normal * normal * W -
                               normal * _rb_Cn[pix_id] * 2.0f, v_d);
             v_alpha += T0 * g;
@@ -355,13 +362,19 @@ bool _rb_pixel_grad(int pix_id, float alpha, float4 color, float3 normal,
         }
     }
 
-    if (kDistType != 0) v_color.w *= 1.0f / max(color.w, DEPTH_DIST_EPS);
+    if (kDistType != 0) {
+        if (!PRE_LOG_DEPTH)
+            v_color.w *= 1.0f / max(color.w, DEPTH_DIST_EPS);
+        else if (kOutputMedian != 0)
+            v_color.w *= pre_inv_depth;
+    }
     v_color.w += v_depth_median;
 #ifdef SS_RASTER_NODEPTH
     v_color.w = 0.0f;
 #endif
 
     _rb_Tg[pix_id] = float2(T0, v_T0);
+    out_w = w;
     return true;
 }
 
@@ -426,19 +439,20 @@ float _rb2_alpha(Frag2d_ s, float2 delta, float cut, out float sigma, out float 
     return sigma < 0.f ? 0.f : alpha;
 }
 
-// sigma / vis come from _rb2_alpha: re-deriving them here would cost a second
-// exp() on every contributing pixel.
+// sigma / vis come from _rb2_step: the 0.5 conic diagonal factor is folded once
+// after the sweep loop.
 [ForceInline]
 void _rb2_alpha_vjp(Frag2d_ s, float2 delta, float sigma, float vis, float dvis,
                     float v_alpha, inout Frag2d_ v) {
     if (sigma >= 0.f && s.opac * vis <= 0.999f) {
         float v_sigma = -s.opac * dvis * v_alpha;
-        v.conic += float3(0.5f * v_sigma * delta.x * delta.x,
-                          v_sigma * delta.x * delta.y,
-                          0.5f * v_sigma * delta.y * delta.y);
-        v.xy += float2(
-            v_sigma * (s.conic.x * delta.x + s.conic.y * delta.y),
-            v_sigma * (s.conic.y * delta.x + s.conic.z * delta.y));
+        float vx = v_sigma * delta.x;
+        float vy = v_sigma * delta.y;
+        v.conic.x += vx * delta.x;
+        v.conic.y += vx * delta.y;
+        v.conic.z += vy * delta.y;
+        v.xy.x += s.conic.x * vx + s.conic.y * vy;
+        v.xy.y += s.conic.y * vx + s.conic.z * vy;
         v.opac += vis * v_alpha;
     }
 }
@@ -447,28 +461,34 @@ void _rb2_alpha_vjp(Frag2d_ s, float2 delta, float sigma, float vis, float dvis,
 // caller's barrier is never skipped.
 [ForceInline]
 void _rb2_step(int pix_id, int active_count, int splat_idx, bool active,
-               uint wg_y, uint wg_z, Frag2d_ splat, float kernel_cut,
+               float2 rel_xy, float splat_reach, Frag2d_ splat,
+               float splat_log_depth, float splat_inv_depth,
+               bool has_cut, float cut_ec, float cut_inv,
                inout Frag2d_ v_splat,
                inout float accum_weight, inout float accum_weight_den,
                inout float max_weight, inout bool touched) {
     if (pix_id < 0 || pix_id >= active_count || !active) return;
     if (splat_idx > _rb_bin[pix_id]) return;
-    uint coord = kRbCompact ? _rb_coord[pix_id] : uint(pix_id);
-    int gx = int(wg_z * TILE_SIZE_DX) + int(coord % TILE_SIZE_DX);
-    int gy = int(wg_y * TILE_SIZE_DY) + int(coord / TILE_SIZE_DX);
-    float2 delta = float2(splat.xy.x - (float(gx) + 0.5f),
-                          splat.xy.y - (float(gy) + 0.5f));
+    float2 delta = rel_xy - _rb_pxy[pix_id];
 
-    float sigma, vis, dvis;
-    float alpha = _rb2_alpha(splat, delta, kernel_cut, sigma, vis, dvis);
+    float sigma =
+        0.5f * (splat.conic.x * delta.x * delta.x +
+                splat.conic.z * delta.y * delta.y) +
+        splat.conic.y * delta.x * delta.y;
+    if (sigma < 0.0f || sigma > splat_reach) return;
+    float dvis;
+    float vis = kernel_vis_precomp(sigma, has_cut, cut_ec, cut_inv, dvis);
+    float alpha = min(0.999f, splat.opac * vis);
     if (alpha <= ALPHA_THRESHOLD) return;
     float4 color = float4(splat.rgb, splat.depth);
 
     float v_alpha;
     float4 v_color;
     float3 v_normal_unused;
-    _rb_pixel_grad(pix_id, alpha, color, float3(0.0f), v_alpha, v_color,
-                   v_normal_unused);
+    float w;
+    _rb_pixel_grad<true>(pix_id, alpha, color, splat_log_depth,
+                         splat_inv_depth, float3(0.0f), v_alpha, v_color,
+                         v_normal_unused, w);
 
     _rb2_alpha_vjp(splat, delta, sigma, vis, dvis, v_alpha, v_splat);
     v_splat.rgb += v_color.xyz;
@@ -476,8 +496,6 @@ void _rb2_step(int pix_id, int active_count, int splat_idx, bool active,
     touched = true;
 
     if (kAccumWeight != 0 || kMaxWeight != 0) {
-        float T0 = _rb_Tg[pix_id].x;
-        float w = alpha * T0;
         if (kMaxWeight != 0) max_weight = max(max_weight, w);
         if (kAccumWeight == kAccumMax)
             accum_weight = max(accum_weight, _rb_awmap[pix_id] * w);
@@ -500,16 +518,31 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint img_off = image_id * p.height * p.width;
     uint wsize = WaveGetLaneCount();
     uint n_waves = RB_THREADS / wsize;
+    bool need_depth =
+        (p.state_flags & kRbDepthBound) != 0u || kDistType != 0 || kOutputMedian != 0;
+    bool has_cut = p.kernel_cut > 0.0f;
+    float cut_ec = has_cut ? exp(-p.kernel_cut) : 0.0f;
+    float cut_inv = has_cut ? 1.0f / (1.0f - cut_ec) : 1.0f;
 
     // ---- load and compact active pixels (2 passes of 32 threads) ----
-    if (tid == 0) _rb_binmax = 0u;
+    if (tid == 0) {
+        _rb_binmax = 0u;
+        _rb_bbox[0] = TILE_SIZE_DX - 1u;
+        _rb_bbox[1] = 0u;
+        _rb_bbox[2] = TILE_SIZE_DY - 1u;
+        _rb_bbox[3] = 0u;
+    }
     GroupMemoryBarrierWithGroupSync();
     int bin_local = -1;
+    uint lx_min = TILE_SIZE_DX - 1u, lx_max = 0u;
+    uint ly_min = TILE_SIZE_DY - 1u, ly_max = 0u;
     uint active_count = 0u;
     for (uint pix0 = 0; pix0 < RB_BLOCK; pix0 += RB_THREADS) {
         uint orig_pix = pix0 + tid;
-        int gx = int(wg.z * TILE_SIZE_DX) + int(orig_pix % TILE_SIZE_DX);
-        int gy = int(wg.y * TILE_SIZE_DY) + int(orig_pix / TILE_SIZE_DX);
+        uint lx = orig_pix & 7u;
+        uint ly = orig_pix >> 3;
+        int gx = int(wg.z * TILE_SIZE_DX + lx);
+        int gy = int(wg.y * TILE_SIZE_DY + ly);
         uint gpix = uint(gy) * p.width + uint(gx);
         bool inside = (gx < int(p.width) && gy < int(p.height));
         int bin = inside ? p.last_ids[img_off + gpix] : -1;
@@ -527,9 +560,15 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             slot = active_count + pos;
         }
         if (keep) {
-            if (kRbCompact) _rb_coord[slot] = orig_pix;
+            _rb_pxy[slot] = float2(float(lx), float(ly));
             _rb_bin[slot] = bin;
             bin_local = max(bin_local, bin);
+            if (inside && bin >= 0) {
+                lx_min = min(lx_min, lx);
+                lx_max = max(lx_max, lx);
+                ly_min = min(ly_min, ly);
+                ly_max = max(ly_max, ly);
+            }
             _rb_load_pixel_state(
                 slot, inside, img_off + gpix, p.render_Ts + img_off,
                 p.v_render_Ts + img_off, gpix, p.out_rgb, p.out_depth,
@@ -541,9 +580,17 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     }
     if (active_count == 0u) return;
     if (!kRbCompact) active_count = RB_BLOCK;  // a constant sweep bound
-    { uint prev; InterlockedMax(_rb_binmax, uint(bin_local + 1), prev); }
+    {
+        uint prev;
+        InterlockedMax(_rb_binmax, uint(bin_local + 1), prev);
+        InterlockedMin(_rb_bbox[0], lx_min, prev);
+        InterlockedMax(_rb_bbox[1], lx_max, prev);
+        InterlockedMin(_rb_bbox[2], ly_min, prev);
+        InterlockedMax(_rb_bbox[3], ly_max, prev);
+    }
     GroupMemoryBarrierWithGroupSync();
     int bin_max = int(_rb_binmax) - 1;
+    if (bin_max < 0) return;
 
     int range_start = p.tile_offsets[image_id * p.tile_height * p.tile_width +
                                      tile_id];
@@ -556,6 +603,10 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 
     float cull_bx0 = float(wg.z * TILE_SIZE_DX);
     float cull_by0 = float(wg.y * TILE_SIZE_DY);
+    float cull_x0 = cull_bx0 + float(_rb_bbox[0]);
+    float cull_x1 = cull_bx0 + float(_rb_bbox[1] + 1u);
+    float cull_y0 = cull_by0 + float(_rb_bbox[2]);
+    float cull_y1 = cull_by0 + float(_rb_bbox[3] + 1u);
 
     // Nothing past the tile's deepest surviving fragment can contribute.
     int count = 0;
@@ -566,21 +617,19 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             int gi = s - int(tid);
             bool ok = false;
             int c_sid = 0;
-            float c_opac = 0.0f;
-            float3 c_conic = float3(0.0f);
-            float2 c_xy = float2(0.0f);
+            float c_reach = 0.0f;
             if (gi >= range_start) {
                 c_sid = p.flatten_ids[gi];
                 float* c_row = scr2_row(p.s_screen, c_sid);
-                c_opac = scr2_opac(c_row);
-                c_conic = scr2_conic(c_row);
-                c_xy = scr2_xy(c_row);
+                float c_opac = scr2_opac(c_row);
                 if (c_opac > ALPHA_THRESHOLD) {
-                    float kk = 0.5f / kernel_reach(c_opac, p.kernel_cut);
+                    float3 c_conic = scr2_conic(c_row);
+                    float2 c_xy = scr2_xy(c_row);
+                    c_reach = kernel_reach_precomp(c_opac, has_cut, cut_ec);
+                    float kk = 0.5f / c_reach;
                     ok = ellipse_box_overlap_test(
-                        c_conic * kk, cull_bx0 - c_xy.x,
-                        cull_bx0 + TILE_SIZE_DX - c_xy.x, cull_by0 - c_xy.y,
-                        cull_by0 + TILE_SIZE_DY - c_xy.y);
+                        c_conic * kk, cull_x0 - c_xy.x, cull_x1 - c_xy.x,
+                        cull_y0 - c_xy.y, cull_y1 - c_xy.y);
                 }
             }
             uint pos, total;
@@ -589,6 +638,7 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 int dst = count + int(pos);
                 _rb_surv[dst] = gi;
                 _rb_ssid[dst] = c_sid;
+                _rb_sreach[dst] = c_reach + 1e-4f;
             }
             count += int(total);
             s -= int(RB_THREADS);
@@ -611,16 +661,18 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             Frag2d_ splat = {float2(0.0f), 0.0f, float3(0.0f), 0.0f,
                              float3(0.0f)};
             uint splat_sid = 0;
+            float splat_reach = -1.0f;
             if (active) {
                 // Re-read the whole row rather than carry the cull's gather in
-                // groupshared: it is one 40-byte row, and the depth/rgb read
-                // below pulls the same lines in regardless.
+                // groupshared: it is one 40-byte row, and the rgb read below
+                // pulls the same lines in regardless.
                 splat_sid = uint(_rb_ssid[surv_pos]);
+                splat_reach = _rb_sreach[surv_pos];
                 float* s_row = scr2_row(p.s_screen, int(splat_sid));
                 splat.xy = scr2_xy(s_row);
                 splat.conic = scr2_conic(s_row);
                 splat.opac = scr2_opac(s_row);
-                splat.depth = scr2_depth(s_row);
+                splat.depth = need_depth ? scr2_depth(s_row) : 0.0f;
                 splat.rgb = scr2_rgb(s_row);
             }
             Frag2d_ v_splat = {float2(0.0f), 0.0f, float3(0.0f), 0.0f,
@@ -630,14 +682,28 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             float max_weight = 0.0f;
             bool touched = false;
 
+            float splat_log_depth = 0.0f;
+            float splat_inv_depth = 1.0f;
+            if (kDistType != 0 && active) {
+                float clamped_d = max(splat.depth, DEPTH_DIST_EPS);
+                splat_log_depth = log(clamped_d);
+                splat_inv_depth = 1.0f / clamped_d;
+            }
+            float2 rel_xy = float2(splat.xy.x - (cull_bx0 + 0.5f),
+                                   splat.xy.y - (cull_by0 + 0.5f));
             for (int t = 0; t < batch_size + int(active_count) - 1; t++) {
                 _rb2_step(t - int(tid), int(active_count), splat_idx, active,
-                          wg.y, wg.z, splat, p.kernel_cut, v_splat,
+                          rel_xy, splat_reach, splat, splat_log_depth,
+                          splat_inv_depth, has_cut, cut_ec, cut_inv, v_splat,
                           accum_weight, accum_weight_den, max_weight, touched);
                 GroupMemoryBarrierWithGroupSync();
             }
 
             if (active && touched) {
+                v_splat.conic.x *= 0.5f;
+                v_splat.conic.z *= 0.5f;
+                if (kDistType != 0 && kOutputMedian == 0)
+                    v_splat.depth *= splat_inv_depth;
                 uint wid = kPacked != 0 ? uint(p.gaussian_ids[splat_sid])
                                         : splat_sid % p.N;
                 float* v_row = scr2_row(p.v_s_screen, int(splat_sid));
@@ -647,15 +713,18 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                 _rb_atomic_add(v_row + SCR2_CONIC + 1, v_splat.conic.y);
                 _rb_atomic_add(v_row + SCR2_CONIC + 2, v_splat.conic.z);
                 _rb_atomic_add(v_row + SCR2_OPAC, v_splat.opac);
-                _rb_atomic_add(v_row + SCR2_DEPTH, v_splat.depth);
+                if (need_depth)
+                    _rb_atomic_add(v_row + SCR2_DEPTH, v_splat.depth);
                 _rb_atomic_add(v_row + SCR2_RGB, v_splat.rgb.x);
                 _rb_atomic_add(v_row + SCR2_RGB + 1, v_splat.rgb.y);
                 _rb_atomic_add(v_row + SCR2_RGB + 2, v_splat.rgb.z);
-                if (kAccumWeight == kAccumMax)
+                if (kAccumWeight == kAccumMax && accum_weight > 0.0f) {
                     atomic_max_f32_nonneg(p.o_accum_weight + wid, accum_weight);
-                else if (kAccumWeight != 0) {
-                    atomic_add_f32((float*)p.o_accum_weight + wid, accum_weight);
-                    if (kAccumWeight == kAccumAvg)
+                } else if (kAccumWeight != 0) {
+                    if (accum_weight != 0.0f && _rb_finitef(accum_weight))
+                        atomic_add_f32((float*)p.o_accum_weight + wid, accum_weight);
+                    if (kAccumWeight == kAccumAvg && accum_weight_den != 0.0f &&
+                        _rb_finitef(accum_weight_den))
                         atomic_add_f32(p.o_accum_weight_den + wid,
                                        accum_weight_den);
                 }
@@ -664,21 +733,29 @@ void rasterize_bwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                                           max_weight * p.max_weight_scale);
             }
         }
-        GroupMemoryBarrierWithGroupSync();  // done reading surv[]
         int rem = max(0, count - num_batches * (int)RB_THREADS);
-        int t_surv = 0, t_ssid = 0;
-        if (int(tid) < rem) {
-            int src = num_batches * (int)RB_THREADS + int(tid);
-            t_surv = _rb_surv[src];
-            t_ssid = _rb_ssid[src];
+        if (rem > 0) {
+            GroupMemoryBarrierWithGroupSync();  // done reading surv[]
+            int t_surv = 0, t_ssid = 0;
+            float t_reach = 0.0f;
+            if (int(tid) < rem) {
+                int src = num_batches * (int)RB_THREADS + int(tid);
+                t_surv = _rb_surv[src];
+                t_ssid = _rb_ssid[src];
+                t_reach = _rb_sreach[src];
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (int(tid) < rem) {
+                _rb_surv[tid] = t_surv;
+                _rb_ssid[tid] = t_ssid;
+                _rb_sreach[tid] = t_reach;
+            }
+            count = rem;
+            GroupMemoryBarrierWithGroupSync();
+        } else {
+            count = 0;
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
-        if (int(tid) < rem) {
-            _rb_surv[tid] = t_surv;
-            _rb_ssid[tid] = t_ssid;
-        }
-        count = rem;
-        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -792,7 +869,9 @@ void _rb3_step(Raster3dgutBwdParams p, int pix_id, int active_count, int splat_i
     float v_alpha;
     float4 v_color;
     float3 v_normal;
-    _rb_pixel_grad(pix_id, alpha, color, c_normal, v_alpha, v_color, v_normal);
+    float w;
+    _rb_pixel_grad<false>(pix_id, alpha, color, 0.0f, 1.0f, c_normal, v_alpha,
+                          v_color, v_normal, w);
 
     float3 v_mean;
     float3x3 v_ir;
@@ -838,8 +917,6 @@ void _rb3_step(Raster3dgutBwdParams p, int pix_id, int active_count, int splat_i
     v_splat.rgb += v_rgb;
 
     if (kAccumWeight != 0 || kMaxWeight != 0) {
-        float T0 = _rb_Tg[pix_id].x;
-        float w = alpha * T0;
         if (kMaxWeight != 0) max_weight = max(max_weight, w);
         if (kAccumWeight == kAccumMax)
             accum_weight = max(accum_weight, _rb_awmap[pix_id] * w);

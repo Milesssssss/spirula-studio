@@ -20,15 +20,10 @@
 // shared configuration (host mirrors: backend/vulkan/SortScanVulkan.cpp)
 // ---------------------------------------------------------------------------
 
-#define SORT_WG 128         // threads per sort workgroup
-#define SORT_ELEMS 16       // keys per thread
-#define SORT_PART 2048      // SORT_WG * SORT_ELEMS
+#define SORT_WG 256         // threads per sort workgroup (== RADIX)
+#define SORT_ELEMS 4        // keys per thread
+#define SORT_PART 1024      // SORT_WG * SORT_ELEMS
 #define RADIX 256
-
-// SORT_WG / the smallest supported subgroup (8). Sizing it to the device's
-// real subgroup is a LOSS -- the 16 KB pads occupancy down to 5 workgroups
-// per SM, which the scatter wants: 4/8/16/32 -> 7.89/6.97/6.66/10.54 ms.
-#define MAX_NSG 16
 
 #define SCAN_WG 256         // threads per scan workgroup
 #define SCAN_ELEMS 8        // elements per thread
@@ -130,7 +125,7 @@ struct SpineLocalParams {
     uint32_t num_parts;
 };
 
-groupshared uint _spinel_tmp[SORT_WG];
+groupshared uint _spinel_wtmp[33];
 
 // One workgroup per digit: exclusive scan of part_hist[d][*] in place,
 // total to digit_total[d].
@@ -140,25 +135,37 @@ void sort_spine_local(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                       uniform SpineLocalParams p) {
     uint d = wg.x;
     uint running = 0;
+    uint wsize = WaveGetLaneCount();
+    uint nwaves = SORT_WG / wsize;
+    uint wave = tid / wsize;
+    uint lane = tid % wsize;
     for (uint chunk = 0; chunk < p.num_parts; chunk += SORT_WG) {
         uint idx = chunk + tid;
-        uint v = idx < p.num_parts ? p.part_hist[d * p.num_parts + idx] : 0;
-        // Hillis-Steele inclusive scan over the workgroup.
-        _spinel_tmp[tid] = v;
+        uint v = idx < p.num_parts ? p.part_hist[d * p.num_parts + idx] : 0u;
+        uint w_excl = WavePrefixSum(v);
+        if (lane == wsize - 1u) _spinel_wtmp[wave] = w_excl + v;
         GroupMemoryBarrierWithGroupSync();
-        [ForceUnroll]
-        for (uint off = 1; off < SORT_WG; off <<= 1) {
-            uint x = tid >= off ? _spinel_tmp[tid - off] : 0;
-            GroupMemoryBarrierWithGroupSync();
-            _spinel_tmp[tid] += x;
-            GroupMemoryBarrierWithGroupSync();
+        if (nwaves <= wsize) {
+            if (wave == 0u) {
+                uint x = lane < nwaves ? _spinel_wtmp[lane] : 0u;
+                uint pr = WavePrefixSum(x);
+                if (lane < nwaves) _spinel_wtmp[lane] = pr;
+                if (lane == nwaves - 1u) _spinel_wtmp[32] = pr + x;
+            }
+        } else if (tid == 0u) {
+            uint s = 0u;
+            for (uint w = 0u; w < nwaves; w++) {
+                uint x = _spinel_wtmp[w];
+                _spinel_wtmp[w] = s;
+                s += x;
+            }
+            _spinel_wtmp[32] = s;
         }
-        uint incl = _spinel_tmp[tid];
-        if (idx < p.num_parts)
-            p.part_hist[d * p.num_parts + idx] = running + incl - v;
-        uint chunk_total = _spinel_tmp[SORT_WG - 1];
         GroupMemoryBarrierWithGroupSync();
-        running += chunk_total;
+        if (idx < p.num_parts)
+            p.part_hist[d * p.num_parts + idx] = running + _spinel_wtmp[wave] + w_excl;
+        running += _spinel_wtmp[32];
+        GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0) p.digit_total[d] = running;
 }
@@ -168,7 +175,7 @@ struct SpineGlobalParams {
     uint32_t* global_base;  // [RADIX] out (exclusive scan)
 };
 
-groupshared uint _spineg_tmp[RADIX];
+groupshared uint _spineg_wtmp[33];
 
 // Single workgroup: exclusive scan of the 256 digit totals.
 [shader("compute")]
@@ -176,20 +183,33 @@ groupshared uint _spineg_tmp[RADIX];
 void sort_spine_global(uint tid: SV_GroupThreadID,
                        uniform SpineGlobalParams p) {
     uint v = p.digit_total[tid];
-    _spineg_tmp[tid] = v;
+    uint wsize = WaveGetLaneCount();
+    uint nwaves = RADIX / wsize;
+    uint wave = tid / wsize;
+    uint lane = tid % wsize;
+    uint w_excl = WavePrefixSum(v);
+    if (lane == wsize - 1u) _spineg_wtmp[wave] = w_excl + v;
     GroupMemoryBarrierWithGroupSync();
-    [ForceUnroll]
-    for (uint off = 1; off < RADIX; off <<= 1) {
-        uint x = tid >= off ? _spineg_tmp[tid - off] : 0;
-        GroupMemoryBarrierWithGroupSync();
-        _spineg_tmp[tid] += x;
-        GroupMemoryBarrierWithGroupSync();
+    if (nwaves <= wsize) {
+        if (wave == 0u) {
+            uint x = lane < nwaves ? _spineg_wtmp[lane] : 0u;
+            uint pr = WavePrefixSum(x);
+            if (lane < nwaves) _spineg_wtmp[lane] = pr;
+        }
+    } else if (tid == 0u) {
+        uint s = 0u;
+        for (uint w = 0u; w < nwaves; w++) {
+            uint x = _spineg_wtmp[w];
+            _spineg_wtmp[w] = s;
+            s += x;
+        }
     }
-    p.global_base[tid] = _spineg_tmp[tid] - v;
+    GroupMemoryBarrierWithGroupSync();
+    p.global_base[tid] = _spineg_wtmp[wave] + w_excl;
 }
 
 // ---------------------------------------------------------------------------
-// radix sort: rank and scatter (stable)
+// radix sort: local SRAM sort + coalesced scatter (stable)
 // ---------------------------------------------------------------------------
 
 struct DownsweepParams {
@@ -206,20 +226,35 @@ struct DownsweepParams {
     uint32_t parts_per_row;
 };
 
-// Ranking scratch. Iterations process SORT_WG contiguous keys; stability
-// needs rank = (prior iterations) + (prior subgroups this iteration) +
-// (rank within subgroup), all in memory order.
-
-// Subgroup-major: the fold walks it with the digit in the lane, so a
-// digit-major row stride of MAX_NSG would put 32 lanes on 2 banks.
-groupshared uint _ds_sg_hist[MAX_NSG * RADIX];
-
-// Write cursor per digit: the partition's global base, advanced by each
-// iteration's counts. Holding the two global bases here keeps them out of the
-// inner loop, which read part_offsets once per key on a num_parts stride.
+// Reused across phases (< 10.5 KB total -> 3 WGs/core on 32 KB GPUs):
+// 1) per-subgroup histogram (8x256 u32, or 4x8-bit packed for subgroup < 32),
+// 2) planar sorted keys (1024 u64 = 2048 u32), 3) sorted values (1024 u32).
+groupshared uint _ds_buf[2 * SORT_PART];
 groupshared uint _ds_cursor[RADIX];
+groupshared uint _ds_delta[RADIX];
+groupshared uint _ds_wtmp[33];
 
-#define DEF_DOWNSWEEP(NAME, KTYPE)                                         \
+[ForceInline] void _ds_store_u32(uint s, uint32_t k) { _ds_buf[s] = k; }
+[ForceInline] uint32_t _ds_load_u32(uint s) { return _ds_buf[s]; }
+#ifndef SS_EMULATE_INT64
+[ForceInline] void _ds_store_u64(uint s, u64key_t k) {
+    _ds_buf[s] = uint(k);
+    _ds_buf[SORT_PART + s] = uint(k >> 32);
+}
+[ForceInline] u64key_t _ds_load_u64(uint s) {
+    return uint64_t(_ds_buf[s]) | (uint64_t(_ds_buf[SORT_PART + s]) << 32);
+}
+#else
+[ForceInline] void _ds_store_u64(uint s, u64key_t k) {
+    _ds_buf[s] = k.x;
+    _ds_buf[SORT_PART + s] = k.y;
+}
+[ForceInline] u64key_t _ds_load_u64(uint s) {
+    return uint2(_ds_buf[s], _ds_buf[SORT_PART + s]);
+}
+#endif
+
+#define DEF_DOWNSWEEP(NAME, KTYPE, STORE_K, LOAD_K)                        \
 [shader("compute")]                                                        \
 [numthreads(SORT_WG, 1, 1)]                                                \
 void NAME(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,                \
@@ -228,52 +263,142 @@ void NAME(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,                \
     if (part >= p.num_parts) return;                                       \
     KTYPE* keys_in = (KTYPE*)p.keys_in;                                    \
     KTYPE* keys_out = (KTYPE*)p.keys_out;                                  \
+    uint wsize = WaveGetLaneCount();                                       \
     uint lane = WaveGetLaneIndex();                                        \
-    uint sg = tid / WaveGetLaneCount();                                    \
-    uint nsg = (SORT_WG + WaveGetLaneCount() - 1) / WaveGetLaneCount();    \
+    uint sg = tid / wsize;                                                 \
+    uint nsg = SORT_WG / wsize;                                            \
     uint4 lt = lane_lt_mask(lane);                                         \
-    for (uint i = tid; i < RADIX; i += SORT_WG)                            \
-        _ds_cursor[i] = p.global_base[i] +                                 \
-                        p.part_offsets[i * p.num_parts + part];            \
-    for (uint i = tid; i < RADIX * MAX_NSG; i += SORT_WG)                  \
-        _ds_sg_hist[i] = 0;                                                \
+    _ds_cursor[tid] = 0u;                                                  \
+    for (uint i = tid; i < 2u * SORT_PART; i += SORT_WG) _ds_buf[i] = 0u;  \
     GroupMemoryBarrierWithGroupSync();                                     \
     gindex_t base = gindex_t(part) * SORT_PART;                            \
+    KTYPE kreg[SORT_ELEMS];                                                \
+    uint ranks[SORT_ELEMS];                                                \
+    uint packed_d = 0u;                                                    \
+    [ForceUnroll]                                                          \
     for (uint e = 0; e < SORT_ELEMS; e++) {                                \
         gindex_t idx = base + e * SORT_WG + tid;                           \
         bool valid = idx < gindex_t(p.n);                                  \
         KTYPE key = valid ? elem_at(keys_in, idx)[0] : KTYPE(0);           \
-        uint d = u64key_digit(key, p.shift, p.digit_mask);                     \
+        kreg[e] = key;                                                     \
+        uint d = valid ? u64key_digit(key, p.shift, p.digit_mask) : 0u;    \
+        packed_d |= (d << (e * 8u));                                       \
         uint4 match = match_digit(d, valid);                               \
         uint rank_sg = popcount4(match & lt);                              \
         bool leader = valid && (lsb4(match) == lane);                      \
-        if (leader) _ds_sg_hist[sg * RADIX + d] = popcount4(match);        \
+        uint cnt = popcount4(match);                                       \
+        if (nsg <= 8u) {                                                   \
+            if (leader) _ds_buf[sg * RADIX + d] = cnt;                     \
+        } else if (leader) {                                               \
+            InterlockedOr(_ds_buf[(sg >> 2) * RADIX + d],                  \
+                          cnt << ((sg & 3u) * 8u));                        \
+        }                                                                  \
         GroupMemoryBarrierWithGroupSync();                                 \
+        uint r_e = 0u;                                                     \
         if (valid) {                                                       \
-            uint prior_sg = 0;                                             \
-            for (uint s = 0; s < sg; s++)                                  \
-                prior_sg += _ds_sg_hist[s * RADIX + d];                    \
-            gindex_t pos = gindex_t(_ds_cursor[d] + prior_sg + rank_sg);   \
-            elem_at(keys_out, pos)[0] = key;                               \
-            elem_at(p.vals_out, pos)[0] = elem_at(p.vals_in, idx)[0];      \
-        }                                                                  \
-        GroupMemoryBarrierWithGroupSync();                                 \
-        /* fold this iteration's counts into the running totals and */     \
-        /* clear the per-subgroup scratch for the next iteration */        \
-        for (uint dd = tid; dd < RADIX; dd += SORT_WG) {                   \
-            uint total = 0;                                                \
-            for (uint s = 0; s < nsg; s++) {                               \
-                total += _ds_sg_hist[s * RADIX + dd];                      \
-                _ds_sg_hist[s * RADIX + dd] = 0;                           \
+            uint prior_sg = 0u;                                            \
+            if (nsg <= 8u) {                                               \
+                for (uint s = 0u; s < sg; s++)                             \
+                    prior_sg += _ds_buf[s * RADIX + d];                    \
+            } else {                                                       \
+                for (uint s = 0u; s < sg; s++)                             \
+                    prior_sg += (_ds_buf[(s >> 2) * RADIX + d] >>          \
+                                 ((s & 3u) * 8u)) & 0xffu;                 \
             }                                                              \
-            _ds_cursor[dd] += total;                                       \
+            r_e = _ds_cursor[d] + prior_sg + rank_sg;                      \
         }                                                                  \
+        ranks[e] = r_e;                                                    \
         GroupMemoryBarrierWithGroupSync();                                 \
+        uint total = 0u;                                                   \
+        if (nsg <= 8u) {                                                   \
+            for (uint s = 0u; s < nsg; s++) {                              \
+                total += _ds_buf[s * RADIX + tid];                         \
+                if (e + 1u < SORT_ELEMS) _ds_buf[s * RADIX + tid] = 0u;    \
+            }                                                              \
+        } else {                                                           \
+            uint nw = (nsg + 3u) >> 2;                                     \
+            for (uint w = 0u; w < nw; w++) {                               \
+                uint word = _ds_buf[w * RADIX + tid];                      \
+                if (e + 1u < SORT_ELEMS) _ds_buf[w * RADIX + tid] = 0u;    \
+                total += (word & 0xffu) + ((word >> 8) & 0xffu) +          \
+                         ((word >> 16) & 0xffu) + (word >> 24);            \
+            }                                                              \
+        }                                                                  \
+        _ds_cursor[tid] += total;                                          \
+        GroupMemoryBarrierWithGroupSync();                                 \
+    }                                                                      \
+    uint local_cnt = _ds_cursor[tid];                                      \
+    uint w_excl = WavePrefixSum(local_cnt);                                \
+    if (lane == wsize - 1u) _ds_wtmp[sg] = w_excl + local_cnt;             \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    if (nsg <= wsize) {                                                    \
+        if (sg == 0u) {                                                    \
+            uint x = lane < nsg ? _ds_wtmp[lane] : 0u;                     \
+            uint pr = WavePrefixSum(x);                                    \
+            if (lane < nsg) _ds_wtmp[lane] = pr;                           \
+            if (lane == nsg - 1u) _ds_wtmp[32] = pr + x;                   \
+        }                                                                  \
+    } else if (tid == 0u) {                                                \
+        uint s = 0u;                                                       \
+        for (uint w = 0u; w < nsg; w++) {                                  \
+            uint x = _ds_wtmp[w];                                          \
+            _ds_wtmp[w] = s;                                               \
+            s += x;                                                        \
+        }                                                                  \
+        _ds_wtmp[32] = s;                                                  \
+    }                                                                      \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    uint local_base = _ds_wtmp[sg] + w_excl;                               \
+    uint valid_total = _ds_wtmp[32];                                       \
+    uint g_base = p.global_base[tid] +                                     \
+                  p.part_offsets[tid * p.num_parts + part];                \
+    _ds_cursor[tid] = local_base;                                          \
+    _ds_delta[tid] = g_base - local_base;                                  \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SORT_ELEMS; e++) {                                \
+        gindex_t idx = base + e * SORT_WG + tid;                           \
+        if (idx < gindex_t(p.n)) {                                         \
+            uint d = (packed_d >> (e * 8u)) & 0xffu;                       \
+            uint s = _ds_cursor[d] + ranks[e];                             \
+            ranks[e] = s;                                                  \
+            STORE_K(s, kreg[e]);                                           \
+        }                                                                  \
+    }                                                                      \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    uint packed_sd = 0u;                                                   \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SORT_ELEMS; e++) {                                \
+        uint s = e * SORT_WG + tid;                                        \
+        if (s < valid_total) {                                             \
+            KTYPE k = LOAD_K(s);                                           \
+            uint d = u64key_digit(k, p.shift, p.digit_mask);               \
+            packed_sd |= (d << (e * 8u));                                  \
+            uint pos = _ds_delta[d] + s;                                   \
+            elem_at(keys_out, gindex_t(pos))[0] = k;                       \
+        }                                                                  \
+    }                                                                      \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SORT_ELEMS; e++) {                                \
+        gindex_t idx = base + e * SORT_WG + tid;                           \
+        if (idx < gindex_t(p.n))                                           \
+            _ds_buf[ranks[e]] = elem_at(p.vals_in, idx)[0];                \
+    }                                                                      \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SORT_ELEMS; e++) {                                \
+        uint s = e * SORT_WG + tid;                                        \
+        if (s < valid_total) {                                             \
+            uint d = (packed_sd >> (e * 8u)) & 0xffu;                      \
+            uint pos = _ds_delta[d] + s;                                   \
+            elem_at(p.vals_out, gindex_t(pos))[0] = _ds_buf[s];            \
+        }                                                                  \
     }                                                                      \
 }
 
-DEF_DOWNSWEEP(sort_downsweep_u32, uint32_t)
-DEF_DOWNSWEEP(sort_downsweep_u64, u64key_t)
+DEF_DOWNSWEEP(sort_downsweep_u32, uint32_t, _ds_store_u32, _ds_load_u32)
+DEF_DOWNSWEEP(sort_downsweep_u64, u64key_t, _ds_store_u64, _ds_load_u64)
 
 // ---------------------------------------------------------------------------
 // two-level scans (inclusive_sum / exclusive_sum)
@@ -318,7 +443,7 @@ struct ScanParams {
 };
 
 groupshared i64acc_t _scan_tmp_i64[SCAN_WG];
-groupshared int _scan_tmp_i32[SCAN_WG];
+groupshared int _scan_wtmp_i32[33];
 
 // uint8 flag arrays go through int8_compat.slang: packed-word extraction on
 // the baseline (allocations are 16-byte rounded, so the word covering byte
@@ -330,6 +455,65 @@ int load_flag_byte(uint32_t* words, uint idx) {
 // macros' 64-bit index would narrow to uint at the call.
 int load_flag_byte(uint32_t* words, gindex_t idx) {
     return int(u8_load(words, idx));
+}
+
+// Fast WavePrefixSum block scan for int32 / uint8-flag scans (2 barriers vs 17).
+#define DEF_SCAN_BLOCKS_I32(NAME, LOAD)                                    \
+[shader("compute")]                                                        \
+[numthreads(SCAN_WG, 1, 1)]                                                \
+void NAME(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,                \
+          uniform ScanParams p) {                                          \
+    uint block = wg.y * p.blocks_per_row + wg.x;                           \
+    if (block * SCAN_BLOCK >= p.n) return;  /* 65535 fold overshoot */     \
+    gindex_t base = gindex_t(block) * SCAN_BLOCK + tid * SCAN_ELEMS;       \
+    int* output = (int*)p.output;                                          \
+    int* block_sums = (int*)p.block_sums;                                  \
+    int loaded[SCAN_ELEMS];                                                \
+    int v[SCAN_ELEMS];                                                     \
+    int thread_total = 0;                                                  \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SCAN_ELEMS; e++) {                                \
+        gindex_t idx = base + e;                                           \
+        int x = idx < gindex_t(p.n) ? (LOAD(idx)) : 0;                     \
+        loaded[e] = x;                                                     \
+        v[e] = thread_total;                                               \
+        thread_total += x;                                                 \
+    }                                                                      \
+    uint wsize = WaveGetLaneCount();                                       \
+    uint nwaves = SCAN_WG / wsize;                                         \
+    uint wave = tid / wsize;                                               \
+    uint lane = tid % wsize;                                               \
+    int w_excl = WavePrefixSum(thread_total);                              \
+    if (lane == wsize - 1u) _scan_wtmp_i32[wave] = w_excl + thread_total;  \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    if (nwaves <= wsize) {                                                 \
+        if (wave == 0u) {                                                  \
+            int x = lane < nwaves ? _scan_wtmp_i32[lane] : 0;              \
+            int pr = WavePrefixSum(x);                                     \
+            if (lane < nwaves) _scan_wtmp_i32[lane] = pr;                  \
+            if (lane == nwaves - 1u) _scan_wtmp_i32[32] = pr + x;          \
+        }                                                                  \
+    } else if (tid == 0u) {                                                \
+        int s = 0;                                                         \
+        for (uint w = 0u; w < nwaves; w++) {                               \
+            int x = _scan_wtmp_i32[w];                                     \
+            _scan_wtmp_i32[w] = s;                                         \
+            s += x;                                                        \
+        }                                                                  \
+        _scan_wtmp_i32[32] = s;                                            \
+    }                                                                      \
+    GroupMemoryBarrierWithGroupSync();                                     \
+    int thread_base = _scan_wtmp_i32[wave] + w_excl;                       \
+    [ForceUnroll]                                                          \
+    for (uint e = 0; e < SCAN_ELEMS; e++) {                                \
+        gindex_t idx = base + e;                                           \
+        if (idx < gindex_t(p.n)) {                                         \
+            int excl = thread_base + v[e];                                 \
+            elem_at(output, idx)[0] = kInclusive != 0                      \
+                ? excl + loaded[e] : excl;                                 \
+        }                                                                  \
+    }                                                                      \
+    if (tid == 0u) block_sums[block] = _scan_wtmp_i32[32];                 \
 }
 
 // LOAD(idx) is an expression over `p` yielding T; blocked layout (each
@@ -387,15 +571,54 @@ void NAME(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,                \
 #define LOAD_I64(idx) (elem_at((i64acc_t*)p.input, idx)[0])
 #define LOAD_FLAG(idx) (load_flag_byte((uint32_t*)p.input, idx) != 0 ? 1 : 0)
 
-DEF_SCAN_BLOCKS(scan_blocks_i32, int, _scan_tmp_i32, LOAD_I32)
+DEF_SCAN_BLOCKS_I32(scan_blocks_i32, LOAD_I32)
 DEF_SCAN_BLOCKS(scan_blocks_i64, i64acc_t, _scan_tmp_i64, LOAD_I64)
 // bool/uint8 flags scanned into an int32 output (select_flagged).
-DEF_SCAN_BLOCKS(scan_blocks_flags, int, _scan_tmp_i32, LOAD_FLAG)
+DEF_SCAN_BLOCKS_I32(scan_blocks_flags, LOAD_FLAG)
 
 struct ScanSpineParams {
     uint32_t* block_sums;  // scanned exclusively in place (cast)
     uint32_t num_blocks;
 };
+
+[shader("compute")]
+[numthreads(SCAN_WG, 1, 1)]
+void scan_spine_i32(uint tid: SV_GroupThreadID, uniform ScanSpineParams p) {
+    int* sums = (int*)p.block_sums;
+    int running = 0;
+    uint wsize = WaveGetLaneCount();
+    uint nwaves = SCAN_WG / wsize;
+    uint wave = tid / wsize;
+    uint lane = tid % wsize;
+    for (uint chunk = 0; chunk < p.num_blocks; chunk += SCAN_WG) {
+        uint idx = chunk + tid;
+        int v = idx < p.num_blocks ? sums[idx] : 0;
+        int w_excl = WavePrefixSum(v);
+        if (lane == wsize - 1u) _scan_wtmp_i32[wave] = w_excl + v;
+        GroupMemoryBarrierWithGroupSync();
+        if (nwaves <= wsize) {
+            if (wave == 0u) {
+                int x = lane < nwaves ? _scan_wtmp_i32[lane] : 0;
+                int pr = WavePrefixSum(x);
+                if (lane < nwaves) _scan_wtmp_i32[lane] = pr;
+                if (lane == nwaves - 1u) _scan_wtmp_i32[32] = pr + x;
+            }
+        } else if (tid == 0u) {
+            int s = 0;
+            for (uint w = 0u; w < nwaves; w++) {
+                int x = _scan_wtmp_i32[w];
+                _scan_wtmp_i32[w] = s;
+                s += x;
+            }
+            _scan_wtmp_i32[32] = s;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (idx < p.num_blocks)
+            sums[idx] = running + _scan_wtmp_i32[wave] + w_excl;
+        running += _scan_wtmp_i32[32];
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
 
 #define DEF_SCAN_SPINE(NAME, T, TMP)                                       \
 [shader("compute")]                                                        \
@@ -423,7 +646,6 @@ void NAME(uint tid: SV_GroupThreadID, uniform ScanSpineParams p) {         \
     }                                                                      \
 }
 
-DEF_SCAN_SPINE(scan_spine_i32, int, _scan_tmp_i32)
 DEF_SCAN_SPINE(scan_spine_i64, i64acc_t, _scan_tmp_i64)
 
 struct ScanAddParams {

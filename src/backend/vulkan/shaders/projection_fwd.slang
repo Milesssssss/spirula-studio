@@ -90,8 +90,13 @@ struct ProjectionFwdParams {
 
 void run_projection<let cam: CameraModelType, D : ICameraDistortion>(
     ProjectionFwdParams p, uint idx) {
-    uint cid = (idx / p.N) % p.C;
-    uint gid = idx % p.N;
+    uint cid = 0u;
+    uint gid = idx;
+    if (p.C != 1u) {
+        uint q = idx / p.N;
+        cid = q % p.C;
+        gid = idx - q * p.N;
+    }
 
     // camera
     float* vm = p.viewmats + cid * 16;
@@ -114,8 +119,6 @@ void run_projection<let cam: CameraModelType, D : ICameraDistortion>(
     float3 scale = float3(p.scales[3 * gid], p.scales[3 * gid + 1],
                           p.scales[3 * gid + 2]);
     float in_opacity = p.opacities[gid];
-    float3 dc = float3(p.features_dc[3 * gid], p.features_dc[3 * gid + 1],
-                       p.features_dc[3 * gid + 2]);
 
     float4 aabb;
     float sorting_depth, radius;
@@ -130,13 +133,16 @@ void run_projection<let cam: CameraModelType, D : ICameraDistortion>(
         p.width, p.height,
         aabb, sorting_depth, radius, s_xy, s_depth, s_conic, s_opac);
 
-    // SH -> rgb, gated exactly like _Base3DGS::project.
+    // SH -> rgb, gated exactly like _Base3DGS::project (skip dc load if culled).
     float3 rgb = float3(0.0f);
-    if (aabb.z > aabb.x && aabb.w > aabb.y)
+    if (aabb.z > aabb.x && aabb.w > aabb.y) {
+        float3 dc = float3(p.features_dc[3 * gid], p.features_dc[3 * gid + 1],
+                           p.features_dc[3 * gid + 2]);
         rgb = eval_splat_color(mean, R, t, dc, p.features_sh, p.sh_stride,
                                gid, p.sh_packed, p.sh_bounds,
                                p.num_sh_buffer, i64mem_get(p.sh_bounds_stride),
                                p.sb_base);
+    }
 
     // store (mirrors the kernel epilogue: clamp, degenerate cull, atomics)
     aabb.x = clamp(aabb.x, 0.0f, float(p.width));
@@ -149,8 +155,14 @@ void run_projection<let cam: CameraModelType, D : ICameraDistortion>(
                        s_opac, rgb);
         p.out_aabb[idx] = aabb16_encode(aabb, p.width, p.height);
         p.out_depths[idx] = sorting_depth;
-        if (!is_null(p.out_radii))
-            InterlockedMax(p.out_radii[gid], asuint(radius));
+        if (!is_null(p.out_radii)) {
+            uint rbits = asuint(radius);
+            if (p.C == 1u) {
+                if (rbits > p.out_radii[gid]) p.out_radii[gid] = rbits;
+            } else {
+                InterlockedMax(p.out_radii[gid], rbits);
+            }
+        }
     } else {
         p.out_aabb[idx] = uint2(0u, 0u);
         p.out_depths[idx] = 0.0f;
@@ -205,8 +217,13 @@ struct Projection3dgutParams {
 
 void run_projection_3dgut<let cam: CameraModelType, D : ICameraDistortion,
                           let surfel: bool>(Projection3dgutParams p, uint idx) {
-    uint cid = (idx / p.N) % p.C;
-    uint gid = idx % p.N;
+    uint cid = 0u;
+    uint gid = idx;
+    if (p.C != 1u) {
+        uint q = idx / p.N;
+        cid = q % p.C;
+        gid = idx - q * p.N;
+    }
 
     float* vm = p.viewmats + cid * 16;
     float3x3 R;
@@ -227,8 +244,6 @@ void run_projection_3dgut<let cam: CameraModelType, D : ICameraDistortion,
     float3 scale = float3(p.scales[3 * gid], p.scales[3 * gid + 1],
                           p.scales[3 * gid + 2]);
     float in_opacity = p.opacities[gid];
-    float3 dc = float3(p.features_dc[3 * gid], p.features_dc[3 * gid + 1],
-                       p.features_dc[3 * gid + 2]);
 
     float4 aabb;
     float sorting_depth, radius;
@@ -244,11 +259,14 @@ void run_projection_3dgut<let cam: CameraModelType, D : ICameraDistortion,
         aabb, sorting_depth, radius, xy, depth, s_scale, s_opac);
 
     float3 rgb = float3(0.0f);
-    if (aabb.z > aabb.x && aabb.w > aabb.y)
+    if (aabb.z > aabb.x && aabb.w > aabb.y) {
+        float3 dc = float3(p.features_dc[3 * gid], p.features_dc[3 * gid + 1],
+                           p.features_dc[3 * gid + 2]);
         rgb = eval_splat_color(mean, R, t, dc, p.features_sh, p.sh_stride,
                                gid, p.sh_packed, p.sh_bounds,
                                p.num_sh_buffer, i64mem_get(p.sh_bounds_stride),
                                p.sb_base);
+    }
 
     aabb.x = clamp(aabb.x, 0.0f, float(p.width));
     aabb.y = clamp(aabb.y, 0.0f, float(p.height));
@@ -259,8 +277,14 @@ void run_projection_3dgut<let cam: CameraModelType, D : ICameraDistortion,
             scrg_store(scrg_row(p.s_screen, idx), s_scale, s_opac, rgb);
         p.out_aabb[idx] = aabb16_encode(aabb, p.width, p.height);
         p.out_depths[idx] = sorting_depth;
-        if (!is_null(p.out_radii))
-            InterlockedMax(p.out_radii[gid], asuint(radius));
+        if (!is_null(p.out_radii)) {
+            uint rbits = asuint(radius);
+            if (p.C == 1u) {
+                if (rbits > p.out_radii[gid]) p.out_radii[gid] = rbits;
+            } else {
+                InterlockedMax(p.out_radii[gid], rbits);
+            }
+        }
     } else {
         p.out_aabb[idx] = uint2(0u, 0u);
         p.out_depths[idx] = 0.0f;
@@ -317,8 +341,12 @@ struct PackedMaskParams {  // fits in the 128-byte push floor: pushed direct
 // by gaussian id and the backward passes need no sort of their own.
 bool run_packed_mask<let cam: CameraModelType, D : ICameraDistortion,
                      let eval3d: bool, let surfel: bool>(PackedMaskParams p, uint idx) {
-    uint gid = idx / p.C;
-    uint cid = idx % p.C;
+    uint gid = idx;
+    uint cid = 0u;
+    if (p.C != 1u) {
+        gid = idx / p.C;
+        cid = idx - gid * p.C;
+    }
 
     float* vm = p.viewmats + cid * 16;
     float3x3 R;
@@ -376,12 +404,9 @@ void projection_packed_mask(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // while out_bits / out_counts hold exactly that many slots.
     if (blk * SS_PMASK_BLOCK >= p.C * p.N) return;
 
-    if (tid < SS_PMASK_WORDS) g_mask_bits[tid] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
     uint idx = blk * SS_PMASK_BLOCK + tid;
+    bool keep = false;
     if (idx < p.C * p.N) {
-        bool keep = false;
         if (kEval3d == 2) {
             SS_DISPATCH_CAM_DIST_FWD(_pm_call_surfel)
         } else if (kEval3d != 0) {
@@ -389,8 +414,49 @@ void projection_packed_mask(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         } else {
             SS_DISPATCH_CAM_DIST_FWD(_pm_call_2d)
         }
-        if (keep) InterlockedOr(g_mask_bits[tid >> 5], 1u << (tid & 31));
     }
+
+    // Wave32/64 ballot writes mask words directly without init barrier or
+    // contended shared-memory atomics.
+    const uint wsize = WaveGetLaneCount();
+    if (wsize == 32u) {
+        uint word = WaveActiveBallot(keep).x;
+        uint wave = tid >> 5;
+        if (WaveIsFirstLane()) {
+            p.out_bits[blk * SS_PMASK_WORDS + wave] = word;
+            g_mask_bits[wave] = countbits(word);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0) {
+            uint n = 0u;
+            [ForceUnroll]
+            for (uint k = 0; k < SS_PMASK_WORDS; ++k) n += g_mask_bits[k];
+            p.out_counts[blk] = int(n);
+        }
+        return;
+    }
+    if (wsize == 64u) {
+        uint4 bal = WaveActiveBallot(keep);
+        uint base_w = (tid >> 6) * 2u;
+        if (WaveIsFirstLane()) {
+            p.out_bits[blk * SS_PMASK_WORDS + base_w] = bal.x;
+            p.out_bits[blk * SS_PMASK_WORDS + base_w + 1u] = bal.y;
+            g_mask_bits[base_w] = countbits(bal.x);
+            g_mask_bits[base_w + 1u] = countbits(bal.y);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0) {
+            uint n = 0u;
+            [ForceUnroll]
+            for (uint k = 0; k < SS_PMASK_WORDS; ++k) n += g_mask_bits[k];
+            p.out_counts[blk] = int(n);
+        }
+        return;
+    }
+
+    if (tid < SS_PMASK_WORDS) g_mask_bits[tid] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (keep) InterlockedOr(g_mask_bits[tid >> 5], 1u << (tid & 31));
     GroupMemoryBarrierWithGroupSync();
 
     if (tid < SS_PMASK_WORDS)
@@ -439,8 +505,12 @@ struct PackedFwdParams {
 
 void run_packed_fwd<let cam: CameraModelType, D : ICameraDistortion,
                     let eval3d: bool, let surfel: bool>(PackedFwdParams p, uint idx, int out_idx) {
-    uint gid = idx / p.C;  // see run_packed_mask
-    uint cid = idx % p.C;
+    uint gid = idx;
+    uint cid = 0u;
+    if (p.C != 1u) {
+        gid = idx / p.C;  // see run_packed_mask
+        cid = idx - gid * p.C;
+    }
 
     float* vm = p.viewmats + cid * 16;
     float3x3 R;
@@ -495,8 +565,14 @@ void run_packed_fwd<let cam: CameraModelType, D : ICameraDistortion,
             scr2_store(scr2_row(p.s_screen, out_idx), xy, depth, conic, opac,
                        rgb);
     }
-    if (!is_null(p.out_radii))
-        InterlockedMax(p.out_radii[gid], asuint(radius));
+    if (!is_null(p.out_radii)) {
+        uint rbits = asuint(radius);
+        if (p.C == 1u) {
+            if (rbits > p.out_radii[gid]) p.out_radii[gid] = rbits;
+        } else {
+            InterlockedMax(p.out_radii[gid], rbits);
+        }
+    }
 }
 
 #define _pk_call_surfel(M, D) run_packed_fwd<M, D, true, true>(p, idx, out_idx)
@@ -512,6 +588,8 @@ void projection_packed_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     PackedFwdParams p = *pp;
     uint blk = wg.y * p.wgs_per_row + wg.x;
     if (blk * SS_PMASK_BLOCK >= p.C * p.N) return;  // fold tail, see the mask
+    int blk_base = blk == 0 ? 0 : p.block_scan[blk - 1];
+    if (p.block_scan[blk] == blk_base) return;  // empty block: skip barrier
     if (tid < SS_PMASK_WORDS)
         g_fwd_bits[tid] = p.mask_bits[blk * SS_PMASK_WORDS + tid];
     GroupMemoryBarrierWithGroupSync();
@@ -522,7 +600,7 @@ void projection_packed_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // Output slot = scanned count of the workgroups before this one + the bits
     // set below this thread inside it. Out-of-range lanes never set a bit, so
     // the range test is implicit.
-    int out_idx = blk == 0 ? 0 : p.block_scan[blk - 1];
+    int out_idx = blk_base;
     for (uint k = 0; k < (tid >> 5); ++k)
         out_idx += int(countbits(g_fwd_bits[k]));
     out_idx += int(countbits(word & ((1u << (tid & 31)) - 1u)));

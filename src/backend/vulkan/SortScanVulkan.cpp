@@ -19,10 +19,10 @@ namespace {
 using vk::SpecList;
 
 // Must mirror shaders/sort_scan.slang.
-constexpr uint32_t kSortPart = 2048;
+constexpr uint32_t kSortPart = 1024;
 constexpr uint32_t kRadix = 256;
 constexpr uint32_t kScanBlock = 2048;
-constexpr uint32_t kMinSubgroup = 8;  // MAX_NSG bound in the shader
+constexpr uint32_t kMinSubgroup = 8;
 
 struct GrowBuffer {
     void* ptr = nullptr;

@@ -80,40 +80,52 @@ void _pb_run_3dgs<let cam : CameraModelType, D : ICameraDistortion>(
         gid = idx % p.N;
     }
 
-    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
-                                      cid);
-    PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
-                              p.features_dc, gid);
-
     float* v_row = scr2_row(p.vs_screen, idx);
     float2 v_xy = scr2_xy(v_row);
     float v_depth = scr2_depth(v_row);
     float3 v_conic = scr2_conic(v_row);
     float v_opac = scr2_opac(v_row);
     float3 v_rgb = scr2_rgb(v_row);
+    bool has_geom = v_xy.x != 0.0f || v_xy.y != 0.0f || v_depth != 0.0f ||
+                    v_conic.x != 0.0f || v_conic.y != 0.0f ||
+                    v_conic.z != 0.0f || v_opac != 0.0f;
+    bool has_rgb = v_rgb.x != 0.0f || v_rgb.y != 0.0f || v_rgb.z != 0.0f;
+    if (!has_geom && !has_rgb) return;
+
+    PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
+                                      cid);
+    PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
+                              p.features_dc, gid);
 
     PbGrads g = pb_grads_zero();
-    pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic, v_opac,
-                      g);
-    ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
-                                i64mem_get(p.sh_bounds_stride));
-    gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
-    ColorRow row;
-    row.fp32 =
-        elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
-    row.packed = p.sh_packed;
-    row.bounds = p.sh_bounds;
-    row.base = sh_addr_base(a, gid);
-    row.bounds_stride = a.bounds_stride;
-    row.pair_pitch = a.pair_pitch;
-    pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    if (has_geom)
+        pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic,
+                          v_opac, g);
+    if (has_rgb) {
+        ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
+                                    i64mem_get(p.sh_bounds_stride));
+        ColorRow row;
+        row.fp32 =
+            elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
+        row.packed = p.sh_packed;
+        row.bounds = p.sh_bounds;
+        row.base = sh_addr_base(a, gid);
+        row.bounds_stride = a.bounds_stride;
+        row.pair_pitch = a.pair_pitch;
+        pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    }
 
     pb_add3(p.vw_means + 3 * gid, g.v_mean);
-    pb_add4(p.vw_quats + 4 * gid, g.v_quat);
-    pb_add3(p.vw_scales + 3 * gid, g.v_scale);
-    pb_add1(p.vw_opacities + gid, g.v_opacity);
-    pb_add3(p.vw_dc + 3 * gid, g.v_dc);
-    pb_scatter_color(elem_at(p.vw_sh, sh_out), g, int(p.sb_base));
+    if (has_geom) {
+        pb_add4(p.vw_quats + 4 * gid, g.v_quat);
+        pb_add3(p.vw_scales + 3 * gid, g.v_scale);
+        pb_add1(p.vw_opacities + gid, g.v_opacity);
+    }
+    if (has_rgb) {
+        gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
+        pb_add3(p.vw_dc + 3 * gid, g.v_dc);
+        pb_scatter_color(elem_at(p.vw_sh, sh_out), g, int(p.sb_base));
+    }
 
     if (kViewmatGrad != 0)
         pb_scatter_viewmat(p.v_viewmats, cid, g.v_R, g.v_t);
@@ -188,37 +200,48 @@ void _pb_run_3dgut<let cam : CameraModelType, D : ICameraDistortion>(
         gid = idx % p.N;
     }
 
+    float* v_row = scrg_row(p.vs_screen, idx);
+    float3 v_sscale = scrg_scale(v_row);
+    float v_sopac = scrg_opac(v_row);
+    float3 v_rgb = scrg_rgb(v_row);
+    bool has_geom = v_sscale.x != 0.0f || v_sscale.y != 0.0f ||
+                    v_sscale.z != 0.0f || v_sopac != 0.0f;
+    bool has_rgb = v_rgb.x != 0.0f || v_rgb.y != 0.0f || v_rgb.z != 0.0f;
+    if (!has_geom && !has_rgb) return;
+
     PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins, p.dist_coeffs,
                                       cid);
     PbSplat s = pb_load_splat(p.means, p.quats, p.scales, p.opacities,
                               p.features_dc, gid);
 
-    float* v_row = scrg_row(p.vs_screen, idx);
-    float3 v_sscale = scrg_scale(v_row);
-    float v_sopac = scrg_opac(v_row);
-    float3 v_rgb = scrg_rgb(v_row);
-
     PbGrads g = pb_grads_zero();
-    pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_sscale, v_sopac, g);
-    ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
-                                i64mem_get(p.sh_bounds_stride));
-    gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
-    ColorRow row;
-    row.fp32 =
-        elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
-    row.packed = p.sh_packed;
-    row.bounds = p.sh_bounds;
-    row.base = sh_addr_base(a, gid);
-    row.bounds_stride = a.bounds_stride;
-    row.pair_pitch = a.pair_pitch;
-    pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    if (has_geom)
+        pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_sscale, v_sopac, g);
+    if (has_rgb) {
+        ShAddrW a = sh_quant_addr_w(p.num_sh_buffer,
+                                    i64mem_get(p.sh_bounds_stride));
+        ColorRow row;
+        row.fp32 =
+            elem_at(p.features_sh, (gindex_t)gid * (gindex_t)p.sh_stride_src);
+        row.packed = p.sh_packed;
+        row.bounds = p.sh_bounds;
+        row.base = sh_addr_base(a, gid);
+        row.bounds_stride = a.bounds_stride;
+        row.pair_pitch = a.pair_pitch;
+        pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
+    }
 
     pb_add3(p.vw_means + 3 * gid, g.v_mean);
-    pb_add4(p.vw_quats + 4 * gid, g.v_quat);
-    pb_add3(p.vw_scales + 3 * gid, g.v_scale);
-    pb_add1(p.vw_opacities + gid, g.v_opacity);
-    pb_add3(p.vw_dc + 3 * gid, g.v_dc);
-    pb_scatter_color(elem_at(p.vw_sh, sh_out), g, int(p.sb_base));
+    if (has_geom) {
+        pb_add4(p.vw_quats + 4 * gid, g.v_quat);
+        pb_add3(p.vw_scales + 3 * gid, g.v_scale);
+        pb_add1(p.vw_opacities + gid, g.v_opacity);
+    }
+    if (has_rgb) {
+        gindex_t sh_out = (gindex_t)gid * (gindex_t)p.sh_stride_v;
+        pb_add3(p.vw_dc + 3 * gid, g.v_dc);
+        pb_scatter_color(elem_at(p.vw_sh, sh_out), g, int(p.sb_base));
+    }
 
     if (kViewmatGrad != 0)
         pb_scatter_viewmat(p.v_viewmats, cid, g.v_R, g.v_t);

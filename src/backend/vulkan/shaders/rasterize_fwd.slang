@@ -34,6 +34,7 @@ const int kRasterPacked = 0;
 const int kOutputScore = 0;
 
 groupshared uint _hit[TILE_AREA];
+groupshared uint _hit_mask[2];  // 64-bit hit bitmask for wsize >= 32
 groupshared uint _done_count;
 
 // SplatScoreRender (primitives/Primitive.cuh) plus the world-id lookup the 2D
@@ -70,6 +71,7 @@ struct Frag2d {
     float3 conic;
     float opac;
     float3 rgb;
+    float reach;
 };
 
 groupshared Frag2d _batch_2d[TILE_AREA];
@@ -152,6 +154,9 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // micro-tile pixel box, for the footprint cull
     float mt_bx0 = float(mt_x * TILE_SIZE_X);
     float mt_by0 = float(mt_y * TILE_SIZE_Y);
+    bool has_cut = p.kernel_cut > 0.0f;
+    float cut_ec = has_cut ? exp(-p.kernel_cut) : 0.0f;
+    float cut_inv = has_cut ? 1.0f / (1.0f - cut_ec) : 1.0f;
 
     if (tid == 0)
         _done_count = 0;
@@ -159,12 +164,15 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     if (done)
         InterlockedAdd(_done_count, 1);
 
+    const uint wsize = WaveGetLaneCount();
+    const uint wave = tid / wsize;
+    const uint lane = tid % wsize;
+    const bool use_mask = (wsize == 32u || wsize == 64u);
+    const bool need_depth =
+        (p.out_depth_on != 0u) || (kDistType != 0) || (kOutputMedian != 0);
+
     // collect and process batches of gaussians, one thread loads one gaussian
     for (uint b = 0; b < num_batches; ++b) {
-        // resync all threads before the next batch overwrites shared, and
-        // stop once every pixel in the workgroup is done (the barrier
-        // publishes the done-count adds; the count is uniform so the break
-        // is divergence-free)
         GroupMemoryBarrierWithGroupSync();
         if (_done_count >= TILE_AREA)
             break;
@@ -173,100 +181,173 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         int idx = batch_start + int(tid);
         bool hit = false;
         if (idx < range_end) {
-            int g = p.flatten_ids[idx];  // flatten index in [I * N] or [nnz]
-            // 2D splatting: the fragment is just the screen data, so load it
-            // (cheap) and cull from its own conic / opacity.
-            Frag2d f;
+            int g = p.flatten_ids[idx];
             float* r = scr2_row(p.s_screen, g);
-            f.xy = scr2_xy(r);
-            f.depth = scr2_depth(r);
-            f.conic = scr2_conic(r);
-            f.opac = scr2_opac(r);
-            f.rgb = scr2_rgb(r);
-            _batch_2d[tid] = f;
-            if (f.opac > ALPHA_THRESHOLD) {
-                float kk = 0.5f / kernel_reach(f.opac, p.kernel_cut);
-                float3 inv_cov = f.conic * kk;
+            float f_opac = scr2_opac(r);
+            if (f_opac > ALPHA_THRESHOLD) {
+                float2 f_xy = scr2_xy(r);
+                float3 f_conic = scr2_conic(r);
+                float reach = kernel_reach_precomp(f_opac, has_cut, cut_ec);
+                float kk = 0.5f / reach;
                 hit = ellipse_box_overlap_test(
-                    inv_cov, mt_bx0 - f.xy.x,
-                    mt_bx0 + float(TILE_SIZE_X) - f.xy.x, mt_by0 - f.xy.y,
-                    mt_by0 + float(TILE_SIZE_Y) - f.xy.y);
-            }
-            if (kOutputScore != 0 && hit) {
-                uint wi = kRasterPacked != 0
-                              ? uint(p.score_io.gaussian_ids[g])
-                              : uint(g) % p.score_io.N;
-                _score[tid] = _rf_splat_score(p.score_io, wi);
+                    f_conic * kk, mt_bx0 - f_xy.x,
+                    mt_bx0 + float(TILE_SIZE_X) - f_xy.x, mt_by0 - f_xy.y,
+                    mt_by0 + float(TILE_SIZE_Y) - f_xy.y);
+                if (hit) {
+                    Frag2d f;
+                    f.xy = f_xy;
+                    float f_depth = need_depth ? scr2_depth(r) : 0.0f;
+                    if (kDistType != 0 && kOutputMedian == 0)
+                        f_depth = log(max(f_depth, DEPTH_DIST_EPS));
+                    f.depth = f_depth;
+                    f.conic = f_conic;
+                    f.opac = f_opac;
+                    f.rgb = scr2_rgb(r);
+                    f.reach = reach + 1e-4f;
+                    _batch_2d[tid] = f;
+                    if (kOutputScore != 0) {
+                        uint wi = kRasterPacked != 0
+                                      ? uint(p.score_io.gaussian_ids[g])
+                                      : uint(g) % p.score_io.N;
+                        _score[tid] = _rf_splat_score(p.score_io, wi);
+                    }
+                }
             }
         }
-        _hit[tid] = hit ? 1u : 0u;
+        if (use_mask) {
+            uint4 bal = WaveActiveBallot(hit);
+            if (wsize == 32u) {
+                if (lane == 0u) _hit_mask[wave] = bal.x;
+            } else {
+                if (lane == 0u) {
+                    _hit_mask[0] = bal.x;
+                    _hit_mask[1] = bal.y;
+                }
+            }
+        } else {
+            _hit[tid] = hit ? 1u : 0u;
+        }
 
-        // wait for other threads to collect the gaussians in the batch
         GroupMemoryBarrierWithGroupSync();
 
-        // process gaussians in the current batch for this pixel
-        uint batch_size = min(TILE_AREA, uint(range_end - batch_start));
-        for (uint t = 0; t < batch_size; ++t) {
-            if (_hit[t] == 0u)  // gaussian misses this micro-tile
-                continue;
-            if (done)
-                continue;
-            Frag2d f = _batch_2d[t];
+        if (!done) {
+            if (use_mask) {
+                for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                    uint m = _hit_mask[half_i];
+                    uint base_t = half_i * 32u;
+                    while (m != 0u) {
+                        uint t = base_t + firstbitlow(m);
+                        m &= m - 1u;
+                        Frag2d f = _batch_2d[t];
+                        float2 delta = float2(f.xy.x - px, f.xy.y - py);
+                        float sigma = 0.5f * (f.conic.x * delta.x * delta.x +
+                                              f.conic.z * delta.y * delta.y) +
+                                      f.conic.y * delta.x * delta.y;
+                        if (sigma < 0.0f || sigma > f.reach)
+                            continue;
+                        float vis0 = kernel_vis_precomp(sigma, has_cut, cut_ec, cut_inv);
+                        float alpha = min(0.999f, f.opac * vis0);
+                        if (alpha <= ALPHA_THRESHOLD)
+                            continue;
 
-            // FragmentFwd::evaluate_alpha(px, py)
-            float2 delta = float2(f.xy.x - px, f.xy.y - py);
-            float sigma = 0.5f * (f.conic.x * delta.x * delta.x +
-                                  f.conic.z * delta.y * delta.y) +
-                          f.conic.y * delta.x * delta.y;
-            float vis0 = kernel_vis(sigma, p.kernel_cut);
-            float alpha = min(0.999f, f.opac * vis0);
-            if (sigma < 0.f)
-                alpha = 0.f;
-            if (alpha <= ALPHA_THRESHOLD)
-                continue;
+                        float3 color_rgb = f.rgb;
+                        float color_depth = f.depth;
+                        float next_T = T * (1.0f - alpha);
 
-            // FragmentFwd::evaluate_color(px, py)
-            float3 color_rgb = f.rgb;
-            float color_depth = f.depth;
+                        if (kOutputMedian != 0) {
+                            if (median_prev_T >= 0.5f && next_T < 0.5f) {
+                                float a = log(median_prev_T);
+                                float bb = log(next_T);
+                                float c = -0.6931471805599453f;
+                                float d = bb - a;
+                                float fr = (abs(d) > 1e-20f) ? (c - a) / d : 0.0f;
+                                median_depth =
+                                    median_prev_z + (color_depth - median_prev_z) * fr;
+                            }
+                            median_prev_T = next_T;
+                            median_prev_z = color_depth;
+                        }
 
-            float next_T = T * (1.0f - alpha);
-
-            // median depth: detect the (unique) post-T crossing of 1/2,
-            // z interpolated in ln(T)
-            if (kOutputMedian != 0) {
-                if (median_prev_T >= 0.5f && next_T < 0.5f) {
-                    float a = log(median_prev_T);
-                    float bb = log(next_T);
-                    float c = -0.6931471805599453f;  // ln(1/2)
-                    float d = bb - a;
-                    float fr = (abs(d) > 1e-20f) ? (c - a) / d : 0.0f;
-                    median_depth =
-                        median_prev_z + (color_depth - median_prev_z) * fr;
+                        if (next_T > 1e-4f) {
+                            float vis = alpha * T;
+                            if (need_depth) {
+                                float acc_depth = color_depth;
+                                if (kDistType != 0 && kOutputMedian != 0)
+                                    acc_depth = log(max(color_depth, DEPTH_DIST_EPS));
+                                if (kDistType != 0) {
+                                    pix2_rgb += color_rgb * color_rgb * vis;
+                                    pix2_depth += acc_depth * acc_depth * vis;
+                                }
+                                pix_depth += acc_depth * vis;
+                            }
+                            pix_rgb += color_rgb * vis;
+                            if (kOutputScore != 0) pix_score += vis * _score[t];
+                            cur_idx = uint(batch_start) + t;
+                            T = next_T;
+                        } else {
+                            done = true;
+                            InterlockedAdd(_done_count, 1);
+                            break;
+                        }
+                    }
+                    if (done) break;
                 }
-                median_prev_T = next_T;
-                median_prev_z = color_depth;
-            }
-
-            if (next_T > 1e-4f) {
-                float vis = alpha * T;
-                // depth distortion accumulates in log space; the rendered
-                // ray depth is recovered as exp(expected log depth) after
-                // the loop
-                float acc_depth = color_depth;
-                if (kDistType != 0)
-                    acc_depth = log(max(color_depth, DEPTH_DIST_EPS));
-                if (kDistType != 0) {
-                    pix2_rgb += color_rgb * color_rgb * vis;
-                    pix2_depth += acc_depth * acc_depth * vis;
-                }
-                pix_rgb += color_rgb * vis;
-                pix_depth += acc_depth * vis;
-                if (kOutputScore != 0) pix_score += vis * _score[t];
-                cur_idx = uint(batch_start) + t;
-                T = next_T;
             } else {
-                done = true;
-                InterlockedAdd(_done_count, 1);
+                uint batch_size = min(TILE_AREA, uint(range_end - batch_start));
+                for (uint t = 0; t < batch_size; ++t) {
+                    if (_hit[t] == 0u) continue;
+                    Frag2d f = _batch_2d[t];
+                    float2 delta = float2(f.xy.x - px, f.xy.y - py);
+                    float sigma = 0.5f * (f.conic.x * delta.x * delta.x +
+                                          f.conic.z * delta.y * delta.y) +
+                                  f.conic.y * delta.x * delta.y;
+                    if (sigma < 0.0f || sigma > f.reach)
+                        continue;
+                    float vis0 = kernel_vis_precomp(sigma, has_cut, cut_ec, cut_inv);
+                    float alpha = min(0.999f, f.opac * vis0);
+                    if (alpha <= ALPHA_THRESHOLD)
+                        continue;
+
+                    float3 color_rgb = f.rgb;
+                    float color_depth = f.depth;
+                    float next_T = T * (1.0f - alpha);
+
+                    if (kOutputMedian != 0) {
+                        if (median_prev_T >= 0.5f && next_T < 0.5f) {
+                            float a = log(median_prev_T);
+                            float bb = log(next_T);
+                            float c = -0.6931471805599453f;
+                            float d = bb - a;
+                            float fr = (abs(d) > 1e-20f) ? (c - a) / d : 0.0f;
+                            median_depth =
+                                median_prev_z + (color_depth - median_prev_z) * fr;
+                        }
+                        median_prev_T = next_T;
+                        median_prev_z = color_depth;
+                    }
+
+                    if (next_T > 1e-4f) {
+                        float vis = alpha * T;
+                        if (need_depth) {
+                            float acc_depth = color_depth;
+                            if (kDistType != 0 && kOutputMedian != 0)
+                                acc_depth = log(max(color_depth, DEPTH_DIST_EPS));
+                            if (kDistType != 0) {
+                                pix2_rgb += color_rgb * color_rgb * vis;
+                                pix2_depth += acc_depth * acc_depth * vis;
+                            }
+                            pix_depth += acc_depth * vis;
+                        }
+                        pix_rgb += color_rgb * vis;
+                        if (kOutputScore != 0) pix_score += vis * _score[t];
+                        cur_idx = uint(batch_start) + t;
+                        T = next_T;
+                    } else {
+                        done = true;
+                        InterlockedAdd(_done_count, 1);
+                        break;
+                    }
+                }
             }
         }
     }
