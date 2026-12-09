@@ -33,23 +33,94 @@ struct BgOptimParams {
     uint _pad;
 };
 
-// Common front half: flat-index decode, sparse image gradient, inline TV
-// gradient. Returns (v, x) — the combined gradient and the current value.
+groupshared float _bo_val[256];
+groupshared float3 _bo_sxyz;
+groupshared uint _bo_has_img_grad;
+
+// Common front half: shared-block preload, fast index decode, sparse image
+// gradient, and inline TV gradient. Returns (v, x).
 [ForceInline]
-void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
-                        out float x) {
+void _bo_grad_and_value(BgOptimParams p, uint block_id, uint blk_rd, uint tid,
+                        uint idx, bool inside, out float v, out float x) {
+    BgReader br = {p.grids, p.grids_q16, p.value_bounds};
+    if (kValueQuant != 0) {
+        if (inside) {
+            float2 mm = p.value_bounds[blk_rd];
+            uint wq = p.grids_q16[idx >> 1];
+            float q = float((wq >> (16u * (idx & 1u))) & 0xffffu);
+            x = mm.x + (mm.y - mm.x) * (q * (1.0f / 65535.0f));
+        } else {
+            x = 0.0f;
+        }
+    } else {
+        x = inside ? p.grids[idx] : 0.0f;
+    }
+    _bo_val[tid] = x;
+
+    if (tid == 0u) {
+        if (p.tv_weight > 0.0f) {
+            float s = p.tv_weight / (6.0f * float(p.N_grids));
+            _bo_sxyz = float3(
+                p.W > 1 ? s / float(p.L * p.H * (p.W - 1)) : 0.0f,
+                p.H > 1 ? s / float(p.L * (p.H - 1) * p.W) : 0.0f,
+                p.L > 1 ? s / float((p.L - 1) * p.H * p.W) : 0.0f);
+        } else {
+            _bo_sxyz = float3(0.0f);
+        }
+        uint has_ig = 0u;
+        uint base_idx = block_id * 256u;
+        if (base_idx < p.total_cells) {
+            uint per_slot = uint(p.L * p.H * p.W * p.C);
+            int cam_lo = int(base_idx / per_slot);
+            int cam_hi = int(min(base_idx + 255u, p.total_cells - 1u) / per_slot);
+            if (p.has_cam_indices == 0) {
+                has_ig = (cam_lo < p.C_batch) ? 1u : 0u;
+            } else {
+                for (int b = 0; b < p.C_batch; b++) {
+                    int cb = p.cam_indices[b];
+                    if (cb >= cam_lo && cb <= cam_hi) {
+                        has_ig = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+        _bo_has_img_grad = has_ig;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     int cam = 0, ci = 0, l = 0, h = 0, w = 0;
     if (inside) {
         uint t = idx;
-        ci = int(t % uint(p.C)); t /= uint(p.C);
-        w = int(t % uint(p.W)); t /= uint(p.W);
-        h = int(t % uint(p.H)); t /= uint(p.H);
-        l = int(t % uint(p.L)); t /= uint(p.L);
-        cam = int(t);
+        if (p.C == 9) {
+            ci = int(t % 9u); t /= 9u;
+        } else if (p.C == 12) {
+            ci = int(t % 12u); t /= 12u;
+        } else if (p.C == 1) {
+            ci = 0;
+        } else {
+            ci = int(t % uint(p.C)); t /= uint(p.C);
+        }
+        if (p.W == 16 && p.H == 16 && p.L == 8) {
+            w = int(t & 15u);
+            h = int((t >> 4) & 15u);
+            l = int((t >> 8) & 7u);
+            cam = int(t >> 11);
+        } else if (p.W == 8 && p.H == 8 && p.L == 4) {
+            w = int(t & 7u);
+            h = int((t >> 3) & 7u);
+            l = int((t >> 6) & 3u);
+            cam = int(t >> 8);
+        } else {
+            w = int(t % uint(p.W)); t /= uint(p.W);
+            h = int(t % uint(p.H)); t /= uint(p.H);
+            l = int(t % uint(p.L)); t /= uint(p.L);
+            cam = int(t);
+        }
     }
 
     float image_g = 0.0f;
-    if (inside) {
+    if (inside && _bo_has_img_grad != 0u) {
         int per_slot = p.L * p.H * p.W * p.C;
         int cell_off = (((l * p.H + h) * p.W + w) * p.C) + ci;
         if (p.has_cam_indices == 0) {
@@ -63,46 +134,49 @@ void _bo_grad_and_value(BgOptimParams p, uint idx, bool inside, out float v,
         }
     }
 
-    BgReader br = {p.grids, p.grids_q16, p.value_bounds};
-
     float tv_g = 0.0f;
     if (inside && p.tv_weight > 0.0f) {
-        float s = p.tv_weight / (6.0f * float(p.N_grids));
-        float sx = s / float(p.L * p.H * (p.W - 1));
-        float sy = s / float(p.L * (p.H - 1) * p.W);
-        float sz = s / float((p.L - 1) * p.H * p.W);
-
-        int cam_base = cam * p.L * p.H * p.W * p.C;
-        int self_off = ((l * p.H + h) * p.W + w) * p.C + ci;
-        float val = bg_read(kValueQuant != 0, br, cam_base + self_off);
-
+        float3 sxyz = _bo_sxyz;
+        int cell_idx = int(idx);
         int sx_step = p.C;
         int sy_step = p.W * p.C;
         int sz_step = p.H * p.W * p.C;
+        int itid = int(tid);
 
-        if (w > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sx_step)) * sx;
-        if (w < p.W - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sx_step)) * sx;
-        if (h > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sy_step)) * sy;
-        if (h < p.H - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sy_step)) * sy;
-        if (l > 0)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off - sz_step)) * sz;
-        if (l < p.L - 1)
-            tv_g += (val - bg_read(kValueQuant != 0, br,
-                                   cam_base + self_off + sz_step)) * sz;
+        if (w > 0) {
+            float nb = (itid >= sx_step) ? _bo_val[uint(itid - sx_step)]
+                                         : bg_read(kValueQuant != 0, br, cell_idx - sx_step);
+            tv_g += (x - nb) * sxyz.x;
+        }
+        if (w < p.W - 1) {
+            float nb = (itid + sx_step < 256) ? _bo_val[uint(itid + sx_step)]
+                                              : bg_read(kValueQuant != 0, br, cell_idx + sx_step);
+            tv_g += (x - nb) * sxyz.x;
+        }
+        if (h > 0) {
+            float nb = (itid >= sy_step) ? _bo_val[uint(itid - sy_step)]
+                                         : bg_read(kValueQuant != 0, br, cell_idx - sy_step);
+            tv_g += (x - nb) * sxyz.y;
+        }
+        if (h < p.H - 1) {
+            float nb = (itid + sy_step < 256) ? _bo_val[uint(itid + sy_step)]
+                                              : bg_read(kValueQuant != 0, br, cell_idx + sy_step);
+            tv_g += (x - nb) * sxyz.y;
+        }
+        if (l > 0) {
+            float nb = (itid >= sz_step) ? _bo_val[uint(itid - sz_step)]
+                                         : bg_read(kValueQuant != 0, br, cell_idx - sz_step);
+            tv_g += (x - nb) * sxyz.z;
+        }
+        if (l < p.L - 1) {
+            float nb = (itid + sz_step < 256) ? _bo_val[uint(itid + sz_step)]
+                                              : bg_read(kValueQuant != 0, br, cell_idx + sz_step);
+            tv_g += (x - nb) * sxyz.z;
+        }
     }
 
     v = image_g * p.grad_scale + tv_g;
     if (!bg_finite(v)) v = 0.0f;
-    x = inside ? bg_read(kValueQuant != 0, br, int(idx)) : 0.0f;
 }
 
 // Value writeback: fp32 direct store, or block-reduced 16-bit re-encode.
@@ -138,7 +212,7 @@ void bilagrid_tv_adam(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     bool inside = idx < p.total_cells;
 
     float v, x;
-    _bo_grad_and_value(p, idx, inside, v, x);
+    _bo_grad_and_value(p, block_id, blk_rd, tid, idx, inside, v, x);
 
     float step_f = float(p.adam_step);
     float inv_bc1 = 1.0f / (1.0f - pow(beta1, step_f));
@@ -205,7 +279,7 @@ void bilagrid_tv_adagrad(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     bool inside = idx < p.total_cells;
 
     float v, x;
-    _bo_grad_and_value(p, idx, inside, v, x);
+    _bo_grad_and_value(p, block_id, blk_rd, tid, idx, inside, v, x);
 
     float accum;
     if (kQuantBits != 0) {

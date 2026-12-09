@@ -40,6 +40,13 @@ float rgb_load1(uint* buf, gindex_t i, uint fmt) {
 
 [ForceInline]
 float3 rgb_load3(uint* buf, gindex_t pix, uint fmt) {
+    if (fmt == kRgbF16) {
+        gindex_t base = 3 * pix;
+        gindex_t w0 = base >> 1;
+        float2 a = unpack_half2(buf[w0]);
+        float2 b = unpack_half2(buf[w0 + 1]);
+        return (base & 1) == 0 ? float3(a.x, a.y, b.x) : float3(a.y, b.x, b.y);
+    }
     return float3(rgb_load1(buf, 3 * pix, fmt), rgb_load1(buf, 3 * pix + 1, fmt),
                   rgb_load1(buf, 3 * pix + 2, fmt));
 }

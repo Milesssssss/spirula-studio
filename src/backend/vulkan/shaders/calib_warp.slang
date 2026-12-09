@@ -170,6 +170,34 @@ float3 cw_sample_cubic_masked(CalibWarpParams p, uint b, gindex_t base, float x,
     return fwsum > 0.0f ? fb / fwsum : float3(0.0f);
 }
 
+// Fast unmasked 4x4 Catmull-Rom clamped to the four inner taps.
+[ForceInline]
+float3 cw_sample_cubic_unmasked(CalibWarpParams p, gindex_t base, float x, float y) {
+    float xf = floor(x), yf = floor(y);
+    int x0 = int(xf), y0 = int(yf);
+    float fx = x - xf, fy = y - yf;
+    float4 wx = cw_catmull_rom(fx), wy = cw_catmull_rom(fy);
+    int cx0 = min(max(x0 - 1, 0), p.W - 1);
+    int cx1 = min(max(x0,     0), p.W - 1);
+    int cx2 = min(max(x0 + 1, 0), p.W - 1);
+    int cx3 = min(max(x0 + 2, 0), p.W - 1);
+    float3 acc = float3(0.0f), lo = float3(1e30f), hi = float3(-1e30f);
+    [ForceUnroll]
+    for (int j = 0; j < 4; ++j) {
+        gindex_t row = base + gindex_t(min(max(y0 - 1 + j, 0), p.H - 1)) * gindex_t(p.W);
+        float3 t0 = rgb_load3(p.gt, row + gindex_t(cx0), p.gt_fmt);
+        float3 t1 = rgb_load3(p.gt, row + gindex_t(cx1), p.gt_fmt);
+        float3 t2 = rgb_load3(p.gt, row + gindex_t(cx2), p.gt_fmt);
+        float3 t3 = rgb_load3(p.gt, row + gindex_t(cx3), p.gt_fmt);
+        acc += wy[j] * (wx.x * t0 + wx.y * t1 + wx.z * t2 + wx.w * t3);
+        if (j == 1 || j == 2) {
+            lo = min(lo, min(t1, t2));
+            hi = max(hi, max(t1, t2));
+        }
+    }
+    return clamp(acc, lo, hi);
+}
+
 int cw_cam(CalibWarpParams p, uint b) {
     return p.has_cam != 0 ? p.cam_indices[b] : int(b);
 }
@@ -197,10 +225,17 @@ void calib_warp_gt_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float sx = float(x) + fl.x, sy = float(y) + fl.y;
     float3 v;
     if (sx >= 0.0f && sx <= float(p.W - 1) && sy >= 0.0f && sy <= float(p.H - 1)) {
-        bool any_valid = true;
-        v = cw_sample_cubic_masked(p, b, base, sx, sy, any_valid);
-        if (!any_valid)
-            v = rgb_load3(p.render, base + gindex_t(pix), p.render_fmt);
+        if (p.has_mask == 0) {
+            if (fl.x == 0.0f && fl.y == 0.0f)
+                v = rgb_load3(p.gt, base + gindex_t(pix), p.gt_fmt);
+            else
+                v = cw_sample_cubic_unmasked(p, base, sx, sy);
+        } else {
+            bool any_valid = true;
+            v = cw_sample_cubic_masked(p, b, base, sx, sy, any_valid);
+            if (!any_valid)
+                v = rgb_load3(p.render, base + gindex_t(pix), p.render_fmt);
+        }
     } else {
         v = rgb_load3(p.render, base + gindex_t(pix), p.render_fmt);
     }
@@ -208,6 +243,21 @@ void calib_warp_gt_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
 }
 
 groupshared float _cw_red[32 * 4 * kMaxQ];
+
+[ForceInline]
+void _cw_wave_reduce4(float4 v, uint wave, uint stride, uint q, uint Q) {
+    float s0 = WaveActiveSum(v.x);
+    float s1 = WaveActiveSum(v.y);
+    float s2 = WaveActiveSum(v.z);
+    float s3 = WaveActiveSum(v.w);
+    if (WaveIsFirstLane()) {
+        uint base = wave * stride;
+        _cw_red[base + 0u * Q + q] = s0;
+        _cw_red[base + 1u * Q + q] = s1;
+        _cw_red[base + 2u * Q + q] = s2;
+        _cw_red[base + 3u * Q + q] = s3;
+    }
+}
 
 // One workgroup per (image, cell, slice of the cell's pixels); every pixel of
 // a cell feeds the same four control points, so the reduction is per corner.
@@ -232,38 +282,66 @@ void calib_warp_accum(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     int cam = cw_cam(p, b);
     float4 intr = p.intrins[b];
     float scx = 1e-3f * intr.x * p.f_scale, scy = 1e-3f * intr.y * p.f_scale;
+    float inv_w = float(n - 1) / float(W), inv_h = float(n - 1) / float(H);
     gindex_t row = gindex_t(cam) * gindex_t(n * n * D);
     gindex_t base = gindex_t(b) * gindex_t(H) * gindex_t(W);
 
-    float acc[4 * kMaxQ];
-    [ForceUnroll]
-    for (int i = 0; i < 4 * kMaxQ; ++i) acc[i] = 0.0f;
+    // Preload this cell's 4 control points once instead of 8-16 loads per pixel.
+    gindex_t o00 = row + gindex_t((cj * n + ci) * D);
+    gindex_t o10 = o00 + gindex_t(D);
+    gindex_t o01 = o00 + gindex_t(n * D);
+    gindex_t o11 = o01 + gindex_t(D);
+    float2 f00 = float2(p.params[o00], p.params[o00 + 1]);
+    float2 f10 = float2(p.params[o10], p.params[o10 + 1]);
+    float2 f01 = float2(p.params[o01], p.params[o01 + 1]);
+    float2 f11 = float2(p.params[o11], p.params[o11 + 1]);
+    float2 p00 = float2(0.0f), p10 = float2(0.0f), p01 = float2(0.0f), p11 = float2(0.0f);
+    if (kParallax != 0) {
+        p00 = float2(p.params[o00 + 2], p.params[o00 + 3]);
+        p10 = float2(p.params[o10 + 2], p.params[o10 + 3]);
+        p01 = float2(p.params[o01 + 2], p.params[o01 + 3]);
+        p11 = float2(p.params[o11 + 2], p.params[o11 + 3]);
+    }
+
+    // Scalar/vector registers (20 floats for D=2) avoid spilling a 52-float array.
+    float4 a_g0 = float4(0.0f), a_g1 = float4(0.0f);
+    float4 a_hA = float4(0.0f), a_hB = float4(0.0f), a_hC = float4(0.0f);
+    float4 a_eg0 = float4(0.0f), a_eg1 = float4(0.0f);
+    float4 a_ehA = float4(0.0f), a_ehB = float4(0.0f), a_ehC = float4(0.0f);
+    float4 a_eehA = float4(0.0f), a_eehB = float4(0.0f), a_eehC = float4(0.0f);
 
     for (int idx = start + int(tid); idx < end; idx += int(kBlock)) {
         int x = bx0 + idx % bw, y = by0 + idx / bw;
-        CwCell c = cw_cell(x, y, W, H, n);
-        if (c.i0 != ci || c.j0 != cj) continue;
-        if (!cw_mask_ok(p, b, x, y)) continue;
+        float u = (float(x) + 0.5f) * inv_w;
+        float v = (float(y) + 0.5f) * inv_h;
+        int i0 = min(max(int(floor(u)), 0), n - 2);
+        int j0 = min(max(int(floor(v)), 0), n - 2);
+        if (i0 != ci || j0 != cj) continue;
+        if (p.has_mask != 0 && !cw_mask_ok(p, b, x, y)) continue;
         gindex_t pix = base + gindex_t(y) * gindex_t(W) + gindex_t(x);
+        float fu = u - float(i0), fv = v - float(j0);
+        float4 w = float4((1.0f - fu) * (1.0f - fv), fu * (1.0f - fv),
+                          (1.0f - fu) * fv, fu * fv);
         float e = cw_inv_depth(p, pix);
-        float2 fl = cw_flow(p, row, c, e, scx, scy);
-        float sx = float(x) + fl.x, sy = float(y) + fl.y;
+        float2 dxy = w.x * f00 + w.y * f10 + w.z * f01 + w.w * f11;
+        if (kParallax != 0)
+            dxy += e * (w.x * p00 + w.y * p10 + w.z * p01 + w.w * p11);
+        float sx = float(x) + dxy.x * scx, sy = float(y) + dxy.y * scy;
         // The central difference reads one pixel either side.
         if (!(sx >= 1.0f && sx <= float(W - 2) && sy >= 1.0f && sy <= float(H - 2)))
             continue;
         float3 I, gx, gy;
         if (p.gt_warped != 0) {
-            // Already resampled at p + flow; skip mask edges so finite diffs stay valid.
             if (x < 1 || x > W - 2 || y < 1 || y > H - 2) continue;
             if (p.has_mask != 0 &&
                 (!cw_mask_ok(p, b, x - 1, y) || !cw_mask_ok(p, b, x + 1, y) ||
                  !cw_mask_ok(p, b, x, y - 1) || !cw_mask_ok(p, b, x, y + 1)))
                 continue;
-            I = cw_tap(p.gt, p.gt_fmt, base, W, H, x, y);
-            gx = (cw_tap(p.gt, p.gt_fmt, base, W, H, x + 1, y) -
-                  cw_tap(p.gt, p.gt_fmt, base, W, H, x - 1, y)) * (0.5f * scx);
-            gy = (cw_tap(p.gt, p.gt_fmt, base, W, H, x, y + 1) -
-                  cw_tap(p.gt, p.gt_fmt, base, W, H, x, y - 1)) * (0.5f * scy);
+            I = rgb_load3(p.gt, pix, p.gt_fmt);
+            gx = (rgb_load3(p.gt, pix + 1, p.gt_fmt) -
+                  rgb_load3(p.gt, pix - 1, p.gt_fmt)) * (0.5f * scx);
+            gy = (rgb_load3(p.gt, pix + gindex_t(W), p.gt_fmt) -
+                  rgb_load3(p.gt, pix - gindex_t(W), p.gt_fmt)) * (0.5f * scy);
         } else {
             I = cw_sample(p.gt, p.gt_fmt, base, W, H, sx, sy);
             gx = (cw_sample(p.gt, p.gt_fmt, base, W, H, sx + 1.0f, sy) -
@@ -281,55 +359,61 @@ void calib_warp_accum(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         }
         float g0 = dot(gx, rg), g1 = dot(gy, rg);
         float hA = rho * dot(gx, gx), hB = rho * dot(gx, gy), hC = rho * dot(gy, gy);
-        float4 w = cw_weights(c);
-        [ForceUnroll]
-        for (int k = 0; k < 4; ++k) {
-            int a = k * kMaxQ;
-            acc[a + 0] += w[k] * g0;
-            acc[a + 1] += w[k] * g1;
-            if (kParallax != 0) {
-                acc[a + 2] += w[k] * e * g0;
-                acc[a + 3] += w[k] * e * g1;
-                float we = w[k] * e, wee = w[k] * e * e;
-                acc[a + 4] += w[k] * hA;
-                acc[a + 5] += w[k] * hB;
-                acc[a + 6] += w[k] * hC;
-                acc[a + 7] += we * hA;
-                acc[a + 8] += we * hB;
-                acc[a + 9] += we * hC;
-                acc[a + 10] += wee * hA;
-                acc[a + 11] += wee * hB;
-                acc[a + 12] += wee * hC;
-            } else {
-                acc[a + 2] += w[k] * hA;
-                acc[a + 3] += w[k] * hB;
-                acc[a + 4] += w[k] * hC;
-            }
+        a_g0 += w * g0;
+        a_g1 += w * g1;
+        a_hA += w * hA;
+        a_hB += w * hB;
+        a_hC += w * hC;
+        if (kParallax != 0) {
+            float4 we = w * e;
+            float4 wee = we * e;
+            a_eg0 += we * g0;
+            a_eg1 += we * g1;
+            a_ehA += we * hA;
+            a_ehB += we * hB;
+            a_ehC += we * hC;
+            a_eehA += wee * hA;
+            a_eehB += wee * hB;
+            a_eehC += wee * hC;
         }
     }
 
     uint wsize = WaveGetLaneCount();
     uint wave = tid / wsize;
-    [ForceUnroll]
-    for (int i = 0; i < 4 * kMaxQ; ++i) {
-        float v = WaveActiveSum(acc[i]);
-        if (WaveIsFirstLane()) _cw_red[wave * uint(4 * kMaxQ) + uint(i)] = v;
+    uint uQ = uint(Q);
+    uint stride = 4u * uQ;
+    _cw_wave_reduce4(a_g0, wave, stride, 0u, uQ);
+    _cw_wave_reduce4(a_g1, wave, stride, 1u, uQ);
+    if (kParallax == 0) {
+        _cw_wave_reduce4(a_hA, wave, stride, 2u, uQ);
+        _cw_wave_reduce4(a_hB, wave, stride, 3u, uQ);
+        _cw_wave_reduce4(a_hC, wave, stride, 4u, uQ);
+    } else {
+        _cw_wave_reduce4(a_eg0,  wave, stride, 2u, uQ);
+        _cw_wave_reduce4(a_eg1,  wave, stride, 3u, uQ);
+        _cw_wave_reduce4(a_hA,   wave, stride, 4u, uQ);
+        _cw_wave_reduce4(a_hB,   wave, stride, 5u, uQ);
+        _cw_wave_reduce4(a_hC,   wave, stride, 6u, uQ);
+        _cw_wave_reduce4(a_ehA,  wave, stride, 7u, uQ);
+        _cw_wave_reduce4(a_ehB,  wave, stride, 8u, uQ);
+        _cw_wave_reduce4(a_ehC,  wave, stride, 9u, uQ);
+        _cw_wave_reduce4(a_eehA, wave, stride, 10u, uQ);
+        _cw_wave_reduce4(a_eehB, wave, stride, 11u, uQ);
+        _cw_wave_reduce4(a_eehC, wave, stride, 12u, uQ);
     }
     GroupMemoryBarrierWithGroupSync();
     int t = int(tid);
-    if (t < 4 * kMaxQ) {
-        int k = t / kMaxQ, q = t % kMaxQ;
-        if (q < Q) {
-            float tot = 0.0f;
-            for (uint wv = 0; wv < kBlock / wsize; ++wv) tot += _cw_red[wv * uint(4 * kMaxQ) + uint(t)];
-            if (tot != 0.0f && !isinf(tot) && !isnan(tot)) {
-                int kk = (cj + (k >> 1)) * n + ci + (k & 1);
-                gindex_t cp = gindex_t(b) * gindex_t(n * n) + gindex_t(kk);
-                if (q < D)
-                    atomic_add_f32(&p.grad[cp * gindex_t(D) + gindex_t(q)], tot);
-                else
-                    atomic_add_f32(&p.hess[cp * gindex_t(DH) + gindex_t(q - D)], tot);
-            }
+    if (t < 4 * Q) {
+        int k = t / Q, q = t % Q;
+        float tot = 0.0f;
+        for (uint wv = 0; wv < kBlock / wsize; ++wv) tot += _cw_red[wv * stride + uint(t)];
+        if (tot != 0.0f && !isinf(tot) && !isnan(tot)) {
+            int kk = (cj + (k >> 1)) * n + ci + (k & 1);
+            gindex_t cp = gindex_t(b) * gindex_t(n * n) + gindex_t(kk);
+            if (q < D)
+                atomic_add_f32(&p.grad[cp * gindex_t(D) + gindex_t(q)], tot);
+            else
+                atomic_add_f32(&p.hess[cp * gindex_t(DH) + gindex_t(q - D)], tot);
         }
     }
 }

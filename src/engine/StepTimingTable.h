@@ -15,6 +15,7 @@
   X("background_sv.background_sv_bwd",               Background,  Pixels) \
   X("background_sv.background_sv_fwd",               Background,  Pixels) \
   X("background_sv.background_sv_prepare",           Background,  Fixed) \
+  X("bilagrid_affine.bilagrid_affine_bwd_tile",      Appearance,  Pixels) \
   X("bilagrid_affine.bilagrid_affine_bwd_v1_grid",   Appearance,  Pixels) \
   X("bilagrid_affine.bilagrid_affine_bwd_v1_rgb",    Appearance,  Pixels) \
   X("bilagrid_affine.bilagrid_affine_bwd_v2",        Appearance,  Pixels) \
@@ -96,7 +97,9 @@
   X("fused_ssim.ssim_bt_blur_adj",                   Loss,        Pixels) \
   X("fused_ssim.ssim_bt_bwd",                        Loss,        Pixels) \
   X("fused_ssim.ssim_bt_bwd_wide",                   Loss,        Pixels) \
+  X("fused_ssim.ssim_bt_bwd_wide16",                 Loss,        Pixels) \
   X("fused_ssim.ssim_bwd_inplace",                   Loss,        Pixels) \
+  X("fused_ssim.ssim_bwd_inplace_wide",              Loss,        Pixels) \
   X("fused_ssim.ssim_mask_cov",                      Loss,        Pixels) \
   X("intersect_tile.active_radii_accum",             Render,      Splats) \
   X("intersect_tile.intersect_offset",               Render,      SplatsPixels) \

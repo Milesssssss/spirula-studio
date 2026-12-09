@@ -501,6 +501,25 @@ void bilagrid_uniform_sample_backward_v1(
     const int* grid_indices
 ) {
     (void)stream;
+    if (v_rgb != nullptr && tile_bwd_fits(L, H, W, h, w)) {
+        ReaderPtrs r = unpack_reader(bilagrid);
+        BpTileParams p{};
+        p.fp32 = r.fp32; p.q16 = r.q16; p.vbounds = r.vbounds;
+        p.rgb = (uint64_t)rgb.p;
+        p.v_output = (uint64_t)v_output;
+        p.v_bilagrid = (uint64_t)v_bilagrid;
+        p.v_rgb = (uint64_t)v_rgb;
+        p.grid_indices = vkk::or_fallback(grid_indices);
+        p.N = N; p.L = L; p.H = H; p.W = W; p.h = h; p.w = w;
+        p.has_grid_indices = grid_indices != nullptr ? 1 : 0;
+        const uint32_t gx = (uint32_t)((w + kTileBwd - 1) / kTileBwd);
+        const uint32_t gy = (uint32_t)((h + kTileBwd - 1) / kTileBwd);
+        check_grid_dims(gx, gy, (uint32_t)N, "affine_bwd_tile");
+        vkk::dispatch_budgeted("bilagrid_affine.bilagrid_affine_bwd_tile",
+                               backend::vk::SpecList{r.vq, 0u, 0u, (uint32_t)rgb.f},
+                               gx, gy, (uint32_t)N, &p, sizeof(p), (double)N * h * w);
+        return;
+    }
     launch_affine_bwd_v1(bilagrid, rgb, nullptr, v_output, v_bilagrid, v_rgb,
                          N, L, H, W, 1, h, w, 1, 1, target_tile_size, 1,
                          grid_indices, false);

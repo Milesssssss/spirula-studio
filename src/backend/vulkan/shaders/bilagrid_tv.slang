@@ -53,23 +53,26 @@ struct TvFwdParams {
     uint groups;
 };
 
-groupshared float _bt_red256[256];
+groupshared float _bt_red_waves[32];  // 256 / 8 max waves
+groupshared float _bt_val[2][256];
 
 [ForceInline]
 float _bt_reduce256(uint tid, float v) {
-    _bt_red256[tid] = v;
+    const uint wsize = WaveGetLaneCount();
+    const uint nwaves = 256u / wsize;
+    float wsum = WaveActiveSum(v);
+    if (nwaves <= 1u) return wsum;
+    if (WaveIsFirstLane()) _bt_red_waves[tid / wsize] = wsum;
     GroupMemoryBarrierWithGroupSync();
-    [ForceUnroll]
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) _bt_red256[tid] += _bt_red256[tid + s];
-        GroupMemoryBarrierWithGroupSync();
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint w = 0u; w < nwaves; w++) total += _bt_red_waves[w];
     }
-    return _bt_red256[0];
+    return total;
 }
 
-// Grid-stride over the flat grid so that neighbouring lanes read neighbouring
-// floats; a partial per workgroup replaces the float atomic, which serializes
-// on RDNA 4 when thousands target one address.
+// Grid-stride over the flat grid; ping-pong shared cache eliminates intra-WG
+// neighbour reads and a partial per workgroup avoids contended float atomics.
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void bilagrid_tv_loss_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
@@ -78,34 +81,49 @@ void bilagrid_tv_loss_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint C = uint(p.C), W = uint(p.W), H = uint(p.H), L = uint(p.L);
     uint sh = W * C, sl = H * sh, sn = L * sl;
     uint total = uint(p.N) * sn;
-    float kw = float(p.L * p.H * (p.W - 1));
-    float kh = float(p.L * (p.H - 1) * p.W);
-    float kl = float((p.L - 1) * p.H * p.W);
+    float inv_kw = p.W > 1 ? (1.0f / float(p.L * p.H * (p.W - 1))) : 0.0f;
+    float inv_kh = p.H > 1 ? (1.0f / float(p.L * (p.H - 1) * p.W)) : 0.0f;
+    float inv_kl = p.L > 1 ? (1.0f / float((p.L - 1) * p.H * p.W)) : 0.0f;
 
-    // e's offsets within its row, layer and image advance by a fixed step;
-    // updating them avoids five runtime divisions per element.
-    uint e = wg.x * 256u + tid, step = p.groups * 256u;
+    // Uniform base loop so every lane joins the ping-pong barrier cleanly.
+    uint step = p.groups * 256u;
+    uint e = wg.x * 256u + tid;
     uint oh = e % sh, ol = e % sl, on = e % sn;
     uint dh = step % sh, dl = step % sl, dn = step % sn;
-    float acc = 0.0f;
-    for (; e < total; e += step) {
-        float val = bg_read(kValueQuant != 0, r, int(e));
-        if (oh >= C) {
-            float d = val - bg_read(kValueQuant != 0, r, int(e - C));
-            acc += d * d / kw;
+    float acc_w = 0.0f, acc_h = 0.0f, acc_l = 0.0f;
+    uint ping = 0u;
+    for (uint base = wg.x * 256u; base < total; base += step) {
+        bool ok = e < total;
+        float val = ok ? bg_read(kValueQuant != 0, r, int(e)) : 0.0f;
+        _bt_val[ping][tid] = val;
+        GroupMemoryBarrierWithGroupSync();
+        if (ok) {
+            if (oh >= C) {
+                float nb = (tid >= C) ? _bt_val[ping][tid - C]
+                                      : bg_read(kValueQuant != 0, r, int(e - C));
+                float d = val - nb;
+                acc_w += d * d;
+            }
+            if (ol >= sh) {
+                float nb = (tid >= sh) ? _bt_val[ping][tid - sh]
+                                       : bg_read(kValueQuant != 0, r, int(e - sh));
+                float d = val - nb;
+                acc_h += d * d;
+            }
+            if (on >= sl) {
+                float nb = (tid >= sl) ? _bt_val[ping][tid - sl]
+                                       : bg_read(kValueQuant != 0, r, int(e - sl));
+                float d = val - nb;
+                acc_l += d * d;
+            }
+            oh += dh; if (oh >= sh) oh -= sh;
+            ol += dl; if (ol >= sl) ol -= sl;
+            on += dn; if (on >= sn) on -= sn;
         }
-        if (ol >= sh) {
-            float d = val - bg_read(kValueQuant != 0, r, int(e - sh));
-            acc += d * d / kh;
-        }
-        if (on >= sl) {
-            float d = val - bg_read(kValueQuant != 0, r, int(e - sl));
-            acc += d * d / kl;
-        }
-        oh += dh; if (oh >= sh) oh -= sh;
-        ol += dl; if (ol >= sl) ol -= sl;
-        on += dn; if (on >= sn) on -= sn;
+        e += step;
+        ping ^= 1u;
     }
+    float acc = acc_w * inv_kw + acc_h * inv_kh + acc_l * inv_kl;
     float sum = _bt_reduce256(tid, acc / float(p.C * p.N));
     if (tid == 0) p.partials[wg.x] = sum;
 }
@@ -217,20 +235,24 @@ void bilagrid_channel_mean_fwd(uint3 bid: SV_GroupID, uint ftid: SV_GroupThreadI
     uint tid = (t.z * 4 + t.y) * 4 + t.x;
     int cell_base = ((((ni * p.L) + li) * p.H + hi) * p.W + wi) * p.C;
 
+    const uint wsize = WaveGetLaneCount();
+    const uint nwaves = 64u / wsize;
+    float inv_n = 1.0f / float(p.N * p.L * p.H * p.W);
     for (int ci = 0; ci < p.C; ci++) {
-        float val = 0.0f;
-        if (inside) val = bg_read(kValueQuant != 0, r, cell_base + ci);
-        GroupMemoryBarrierWithGroupSync();
-        _bt_red64[tid] = val;
-        GroupMemoryBarrierWithGroupSync();
-        [ForceUnroll]
-        for (uint s = 32; s > 0; s >>= 1) {
-            if (tid < s) _bt_red64[tid] += _bt_red64[tid + s];
+        float val = inside ? bg_read(kValueQuant != 0, r, cell_base + ci) : 0.0f;
+        float wsum = WaveActiveSum(val);
+        float sum = wsum;
+        if (nwaves > 1u) {
             GroupMemoryBarrierWithGroupSync();
+            if (WaveIsFirstLane()) _bt_red64[ftid / wsize] = wsum;
+            GroupMemoryBarrierWithGroupSync();
+            if (ftid == 0u) {
+                sum = 0.0f;
+                for (uint w = 0u; w < nwaves; w++) sum += _bt_red64[w];
+            }
         }
-        if (tid == 0)
-            atomic_add_f32(&p.channel_mean[ci],
-                           _bt_red64[0] / float(p.N * p.L * p.H * p.W));
+        if (ftid == 0u && sum != 0.0f)
+            atomic_add_f32(&p.channel_mean[ci], sum * inv_n);
     }
 }
 

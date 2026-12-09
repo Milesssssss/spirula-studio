@@ -331,9 +331,67 @@ void _ms_load_pixel(PplParams p, int batch_idx, gindex_t idx, int x_dst,
     rgb_mask_v = false;
     alpha_mask_v = (p.has_mask != 0) && !seg_ign;
     if ((p.in_flags & kInRefAlpha) != 0) {
-        uint m = _ms_nearest_u8(p.ref_alpha, batch_idx, x_dst, y_dst,
-                                p.W_render, p.H_render, p.W_ref_alpha,
-                                p.H_ref_alpha);
+        uint m = (p.W_ref_alpha == p.W_render && p.H_ref_alpha == p.H_render)
+            ? _ms_load_u8(p.ref_alpha, uint(idx))
+            : _ms_nearest_u8(p.ref_alpha, batch_idx, x_dst, y_dst,
+                             p.W_render, p.H_render, p.W_ref_alpha,
+                             p.H_ref_alpha);
+        ref_alpha_v = (m == 1u);
+        rgb_mask_v = (m & 1u) != 0u;
+        if (seg_ign) alpha_mask_v = (p.has_mask != 0) && (m != 0u);
+    }
+}
+
+[ForceInline]
+bool _ms_is_rgb_dist_fast(PplParams p) {
+    const uint kGeoFlags = kInRefDepth | kInRenderNormal | kInDepthNormal |
+                           kInRefNormal | kInMedianDepth | kInMedianNormal;
+    return (p.in_flags & kGeoFlags) == 0u &&
+           p.weights[int(LossWeightIndex::AlphaSup)] == 0.0f &&
+           p.weights[int(LossWeightIndex::AlphaSupUnder)] == 0.0f &&
+           p.weights[int(LossWeightIndex::AlphaReg)] == 0.0f;
+}
+
+[ForceInline]
+[Differentiable]
+float2 _ms_rgb_losses(float3 render_rgb, float3 ref_rgb,
+                      no_diff float w_l1, no_diff float w_l2,
+                      no_diff bool has_yuv, no_diff float w_yl1,
+                      no_diff float w_yl2, no_diff float w_ul2,
+                      no_diff float w_vl2) {
+    float l2 = l2_loss(render_rgb, ref_rgb);
+    float loss = w_l1 * l1_loss(render_rgb, ref_rgb) + w_l2 * l2;
+    if (has_yuv) {
+        float3 render_yuv = rgb_to_yuv(render_rgb);
+        float3 ref_yuv = rgb_to_yuv(ref_rgb);
+        float dY = render_yuv.x - ref_yuv.x;
+        float dU = render_yuv.y - ref_yuv.y;
+        float dV = render_yuv.z - ref_yuv.z;
+        loss += w_yl1 * abs(dY) + w_yl2 * dY * dY +
+                w_ul2 * dU * dU + w_vl2 * dV * dV;
+    }
+    return float2(loss, clamp(l2, 0.0f, 1.0f));
+}
+
+[ForceInline]
+void _ms_load_mask_only(PplParams p, int batch_idx, uint pixel_idx,
+                        gindex_t idx, out bool ref_alpha_v, out bool rgb_mask_v,
+                        out bool alpha_mask_v) {
+    bool seg_ign = (p.in_flags & kInSegIgnMask) != 0u;
+    ref_alpha_v = false;
+    rgb_mask_v = false;
+    alpha_mask_v = (p.has_mask != 0) && !seg_ign;
+    if ((p.in_flags & kInRefAlpha) != 0) {
+        uint m;
+        if (p.W_ref_alpha == p.W_render && p.H_ref_alpha == p.H_render) {
+            m = _ms_load_u8(p.ref_alpha, uint(idx));
+        } else {
+            int x_dst = int(pixel_idx % uint(p.W_render));
+            int y_dst = int(pixel_idx / uint(p.W_render));
+            m = _ms_nearest_u8(p.ref_alpha, batch_idx, x_dst, y_dst,
+                               p.W_render, p.H_render, p.W_ref_alpha,
+                               p.H_ref_alpha);
+        }
         ref_alpha_v = (m == 1u);
         rgb_mask_v = (m & 1u) != 0u;
         if (seg_ign) alpha_mask_v = (p.has_mask != 0) && (m != 0u);
@@ -343,16 +401,150 @@ void _ms_load_pixel(PplParams p, int batch_idx, gindex_t idx, int x_dst,
 // One partial per wave and raw loss (256 / 8 waves at llvmpipe's width), so
 // every loss reduces behind one barrier rather than two each.
 groupshared float _ms_red[32 * kNRaw];
+groupshared uint _ms_cnt[32 * 3];
+groupshared float _ms_vloss[kNRaw];
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void ppl_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
              uniform PplParams* ppp) {
     PplParams p = *ppp;
-    uint pixel_idx = (wg.z * p.wgs_per_row + wg.x) * 256 + tid;
+    uint wg_pix0 = (wg.z * p.wgs_per_row + wg.x) * 256u;
+    uint pixel_idx = wg_pix0 + tid;
     uint batch_idx = wg.y;
     if (batch_idx >= uint(p.B)) return;
     gindex_t idx = (gindex_t)batch_idx * (gindex_t)p.ppi + (gindex_t)pixel_idx;
+    bool inside = pixel_idx < p.ppi;
+
+    // Fast path for RGB (+ optional distortion) supervision: skips unused
+    // geometry/normal/median/alpha modalities and 25+ zero wave reductions.
+    if (_ms_is_rgb_dist_fast(p)) {
+        float w_l1 = p.weights[int(LossWeightIndex::RgbSupL1)];
+        float w_l2 = p.weights[int(LossWeightIndex::RgbSupL2)];
+        float w_yl1 = p.weights[int(LossWeightIndex::YSupL1)];
+        float w_yl2 = p.weights[int(LossWeightIndex::YSupL2)];
+        float w_ul2 = p.weights[int(LossWeightIndex::USupL2)];
+        float w_vl2 = p.weights[int(LossWeightIndex::VSupL2)];
+        float w_rdist = p.weights[int(LossWeightIndex::RgbDistReg)];
+        float w_ddist = p.weights[int(LossWeightIndex::DepthDistReg)];
+        float w_ndist = p.weights[int(LossWeightIndex::NormalDistReg)];
+        bool has_yuv = (w_yl1 != 0.0f || w_yl2 != 0.0f ||
+                        w_ul2 != 0.0f || w_vl2 != 0.0f);
+        bool has_dist = (w_rdist != 0.0f || w_ddist != 0.0f || w_ndist != 0.0f);
+        uint ren_fmt = (p.in_flags >> kInRenderRgbFmtShift) & 3u;
+        uint ref_fmt = (p.in_flags >> kInRefRgbFmtShift) & 3u;
+
+        float rgb_loss = 0.0f;
+        float rgb_l2 = 0.0f;
+        float rdist_loss = 0.0f;
+        float ddist_loss = 0.0f;
+        float ndist_loss = 0.0f;
+        bool mask = false;
+        bool a_over = false;
+        bool a_under = false;
+        if (inside) {
+            bool ref_alpha_v = false, rgb_mask_v = false, alpha_mask_v = false;
+            if (p.has_mask != 0)
+                _ms_load_mask_only(p, int(batch_idx), pixel_idx, idx,
+                                   ref_alpha_v, rgb_mask_v, alpha_mask_v);
+            mask = p.has_mask != 0 ? rgb_mask_v : true;
+            a_over = alpha_mask_v && !ref_alpha_v;
+            a_under = alpha_mask_v && ref_alpha_v;
+            if (mask) {
+                float3 render_rgb = (p.in_flags & kInRenderRgb) != 0
+                    ? rgb_load3(p.render_rgb, idx, ren_fmt) : float3(0.0f);
+                float3 ref_rgb = (p.in_flags & kInRefRgb) != 0
+                    ? rgb_load3(p.ref_rgb, idx, ref_fmt) : float3(0.0f);
+                if (p.saturation_threshold > 0.0f &&
+                    min(min(render_rgb.x, render_rgb.y), render_rgb.z) > p.saturation_threshold &&
+                    min(min(ref_rgb.x, ref_rgb.y), ref_rgb.z) > p.saturation_threshold) {
+                    mask = false;
+                } else {
+                    float2 rl = _ms_rgb_losses(render_rgb, ref_rgb, w_l1, w_l2,
+                                               has_yuv, w_yl1, w_yl2, w_ul2, w_vl2);
+                    rgb_loss = rl.x;
+                    rgb_l2 = rl.y;
+                    if (w_rdist != 0.0f && (p.in_flags & kInRgbDist) != 0)
+                        rdist_loss = w_rdist * mean3(_ms_load_f3(p.rgb_dist, idx));
+                    if (w_ddist != 0.0f && (p.in_flags & kInDepthDist) != 0)
+                        ddist_loss = w_ddist * p.depth_dist[idx];
+                    if (w_ndist != 0.0f && (p.in_flags & kInNormalDist) != 0)
+                        ndist_loss = w_ndist * mean3(_ms_load_f3(p.normal_dist, idx));
+                }
+            }
+            if ((p.in_flags & kInLossMap) != 0)
+                p.loss_map[idx] = abs(rgb_loss + rdist_loss + ddist_loss + ndist_loss);
+        }
+
+        float fl = _ms_finite(rgb_loss) ? rgb_loss : 0.0f;
+        float f2 = _ms_finite(rgb_l2) ? rgb_l2 : 0.0f;
+        uint wsize = WaveGetLaneCount();
+        uint nwaves = 256u / wsize;
+        uint wave = tid / wsize;
+        float ws_l = WaveActiveSum(fl);
+        float ws_2 = WaveActiveSum(f2);
+        float ws_rd = w_rdist != 0.0f
+            ? WaveActiveSum(_ms_finite(rdist_loss) ? rdist_loss : 0.0f) : 0.0f;
+        float ws_dd = w_ddist != 0.0f
+            ? WaveActiveSum(_ms_finite(ddist_loss) ? ddist_loss : 0.0f) : 0.0f;
+        float ws_nd = w_ndist != 0.0f
+            ? WaveActiveSum(_ms_finite(ndist_loss) ? ndist_loss : 0.0f) : 0.0f;
+        uint wc_m = WaveActiveCountBits(inside && mask);
+        uint wc_o = p.has_mask != 0 ? WaveActiveCountBits(inside && a_over) : 0u;
+        uint wc_u = p.has_mask != 0 ? WaveActiveCountBits(inside && a_under) : 0u;
+        if (WaveIsFirstLane()) {
+            _ms_red[wave * 5u + 0u] = ws_l;
+            _ms_red[wave * 5u + 1u] = ws_2;
+            if (has_dist) {
+                _ms_red[wave * 5u + 2u] = ws_rd;
+                _ms_red[wave * 5u + 3u] = ws_dd;
+                _ms_red[wave * 5u + 4u] = ws_nd;
+            }
+            _ms_cnt[wave * 3u + 0u] = wc_m;
+            _ms_cnt[wave * 3u + 1u] = wc_o;
+            _ms_cnt[wave * 3u + 2u] = wc_u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid == 0u) {
+            float sl = 0.0f, s2 = 0.0f, srd = 0.0f, sdd = 0.0f, snd = 0.0f;
+            uint cm = 0u, co = 0u, cu = 0u;
+            for (uint w = 0u; w < nwaves; w++) {
+                sl += _ms_red[w * 5u + 0u];
+                s2 += _ms_red[w * 5u + 1u];
+                if (has_dist) {
+                    srd += _ms_red[w * 5u + 2u];
+                    sdd += _ms_red[w * 5u + 3u];
+                    snd += _ms_red[w * 5u + 4u];
+                }
+                cm += _ms_cnt[w * 3u + 0u];
+                co += _ms_cnt[w * 3u + 1u];
+                cu += _ms_cnt[w * 3u + 2u];
+            }
+            if (sl != 0.0f && _ms_finite(sl))
+                atomic_add_f32(p.losses + int(RawLossIndex::RgbLoss), sl);
+            if (s2 != 0.0f && _ms_finite(s2))
+                atomic_add_f32(p.losses + int(RawLossIndex::RgbL2), s2);
+            if (has_dist) {
+                if (srd != 0.0f && _ms_finite(srd))
+                    atomic_add_f32(p.losses + int(RawLossIndex::RgbDistReg), srd);
+                if (sdd != 0.0f && _ms_finite(sdd))
+                    atomic_add_f32(p.losses + int(RawLossIndex::DepthDistReg), sdd);
+                if (snd != 0.0f && _ms_finite(snd))
+                    atomic_add_f32(p.losses + int(RawLossIndex::NormalDistReg), snd);
+            }
+            if (wg_pix0 < p.ppi) {
+                float cp = float(min(256u, p.ppi - wg_pix0));
+                atomic_add_f32(p.losses + int(RawLossIndex::PixelsTotal), cp);
+            }
+            if (cm != 0u)
+                atomic_add_f32(p.losses + int(RawLossIndex::MaskTotal), float(cm));
+            if (co != 0u)
+                atomic_add_f32(p.losses + int(RawLossIndex::AlphaOverTotal), float(co));
+            if (cu != 0u)
+                atomic_add_f32(p.losses + int(RawLossIndex::AlphaUnderTotal), float(cu));
+        }
+        return;
+    }
 
     int x_dst = int(pixel_idx % uint(p.W_render));
     int y_dst = int(pixel_idx / uint(p.W_render));
@@ -360,7 +552,6 @@ void ppl_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float losses[kNRaw];
     for (int i = 0; i < kNRaw; i++) losses[i] = 0.0f;
 
-    bool inside = pixel_idx < p.ppi;
     if (inside) {
         float3 render_rgb, ref_rgb, render_normal, depth_normal, ref_normal_v;
         float3 rgb_dist, normal_dist, median_normal;
@@ -433,25 +624,125 @@ void ppl_bwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     PplParams p = *ppp;
     uint pixel_idx = (wg.z * p.wgs_per_row + wg.x) * 256 + tid;
     uint batch_idx = wg.y;
-    if (batch_idx >= uint(p.B) || pixel_idx >= p.ppi) return;
+    if (batch_idx >= uint(p.B)) return;
     gindex_t idx = (gindex_t)batch_idx * (gindex_t)p.ppi + (gindex_t)pixel_idx;
 
-    int x_dst = int(pixel_idx % uint(p.W_render));
-    int y_dst = int(pixel_idx / uint(p.W_render));
+    // Fast path for RGB (+ optional distortion) supervision: avoids 31-slot
+    // v_losses preload and full 13-output autodiff register spill.
+    const uint kRgbAllowedOuts = kOutVRenderRgb | kOutVRefRgb |
+                                 kOutVRenderDepth | kOutVRenderTs |
+                                 kOutVRgbDist | kOutVDepthDist |
+                                 kOutVNormalDist;
+    if (_ms_is_rgb_dist_fast(p) && (p.out_flags & ~kRgbAllowedOuts) == 0u) {
+        if (pixel_idx >= p.ppi) return;
+        float v_rgb_loss = p.losses[int(RawLossIndex::RgbLoss)];
+        float v_rgb_l2 = p.losses[int(RawLossIndex::RgbL2)];
+        float v_rdist = p.losses[int(RawLossIndex::RgbDistReg)];
+        float v_ddist = p.losses[int(RawLossIndex::DepthDistReg)];
+        float v_ndist = p.losses[int(RawLossIndex::NormalDistReg)];
+        float w_rdist = p.weights[int(LossWeightIndex::RgbDistReg)];
+        float w_ddist = p.weights[int(LossWeightIndex::DepthDistReg)];
+        float w_ndist = p.weights[int(LossWeightIndex::NormalDistReg)];
+        float g_rd = (v_rdist != 0.0f && w_rdist != 0.0f)
+            ? (v_rdist * w_rdist * (1.0f / 3.0f)) : 0.0f;
+        float g_dd = (v_ddist != 0.0f && w_ddist != 0.0f)
+            ? (v_ddist * w_ddist) : 0.0f;
+        float g_nd = (v_ndist != 0.0f && w_ndist != 0.0f)
+            ? (v_ndist * w_ndist * (1.0f / 3.0f)) : 0.0f;
+        bool need_rgb = (v_rgb_loss != 0.0f || v_rgb_l2 != 0.0f);
+        bool need_dist = (g_rd != 0.0f || g_dd != 0.0f || g_nd != 0.0f);
+
+        float3 v_render_rgb = float3(0.0f);
+        float3 v_ref_rgb = float3(0.0f);
+        bool mask = false;
+        if (need_rgb || need_dist) {
+            mask = true;
+            if (p.has_mask != 0) {
+                bool ref_alpha_v, rgb_mask_v, alpha_mask_v;
+                _ms_load_mask_only(p, int(batch_idx), pixel_idx, idx,
+                                   ref_alpha_v, rgb_mask_v, alpha_mask_v);
+                mask = rgb_mask_v;
+            }
+            if (mask && (need_rgb || p.saturation_threshold > 0.0f)) {
+                uint ren_fmt = (p.in_flags >> kInRenderRgbFmtShift) & 3u;
+                uint ref_fmt = (p.in_flags >> kInRefRgbFmtShift) & 3u;
+                float3 render_rgb = (p.in_flags & kInRenderRgb) != 0
+                    ? rgb_load3(p.render_rgb, idx, ren_fmt) : float3(0.0f);
+                float3 ref_rgb = (p.in_flags & kInRefRgb) != 0
+                    ? rgb_load3(p.ref_rgb, idx, ref_fmt) : float3(0.0f);
+                if (p.saturation_threshold > 0.0f &&
+                    min(min(render_rgb.x, render_rgb.y), render_rgb.z) > p.saturation_threshold &&
+                    min(min(ref_rgb.x, ref_rgb.y), ref_rgb.z) > p.saturation_threshold) {
+                    mask = false;
+                } else if (need_rgb) {
+                    float w_l1 = p.weights[int(LossWeightIndex::RgbSupL1)];
+                    float w_l2 = p.weights[int(LossWeightIndex::RgbSupL2)];
+                    float w_yl1 = p.weights[int(LossWeightIndex::YSupL1)];
+                    float w_yl2 = p.weights[int(LossWeightIndex::YSupL2)];
+                    float w_ul2 = p.weights[int(LossWeightIndex::USupL2)];
+                    float w_vl2 = p.weights[int(LossWeightIndex::VSupL2)];
+                    bool has_yuv = (w_yl1 != 0.0f || w_yl2 != 0.0f ||
+                                    w_ul2 != 0.0f || w_vl2 != 0.0f);
+                    var dp_ren = diffPair(render_rgb);
+                    var dp_ref = diffPair(ref_rgb);
+                    bwd_diff(_ms_rgb_losses)(
+                        dp_ren, dp_ref, w_l1, w_l2, has_yuv, w_yl1, w_yl2,
+                        w_ul2, w_vl2, float2(v_rgb_loss, v_rgb_l2));
+                    v_render_rgb = dp_ren.d;
+                    v_ref_rgb = dp_ref.d;
+                }
+            }
+        }
+        if ((p.out_flags & kOutVRenderRgb) != 0) {
+            p.v_render_rgb[3 * idx] = v_render_rgb.x;
+            p.v_render_rgb[3 * idx + 1] = v_render_rgb.y;
+            p.v_render_rgb[3 * idx + 2] = v_render_rgb.z;
+        }
+        if ((p.out_flags & kOutVRefRgb) != 0) {
+            p.v_ref_rgb[3 * idx] = v_ref_rgb.x;
+            p.v_ref_rgb[3 * idx + 1] = v_ref_rgb.y;
+            p.v_ref_rgb[3 * idx + 2] = v_ref_rgb.z;
+        }
+        if ((p.out_flags & kOutVRenderDepth) != 0) p.v_render_depth[idx] = 0.0f;
+        if ((p.out_flags & kOutVRenderTs) != 0) p.v_render_Ts[idx] = 0.0f;
+        if ((p.out_flags & kOutVRgbDist) != 0) {
+            float gv = mask ? g_rd : 0.0f;
+            p.v_rgb_dist[3 * idx] = gv;
+            p.v_rgb_dist[3 * idx + 1] = gv;
+            p.v_rgb_dist[3 * idx + 2] = gv;
+        }
+        if ((p.out_flags & kOutVDepthDist) != 0)
+            p.v_depth_dist[idx] = mask ? g_dd : 0.0f;
+        if ((p.out_flags & kOutVNormalDist) != 0) {
+            float gv = mask ? g_nd : 0.0f;
+            p.v_normal_dist[3 * idx] = gv;
+            p.v_normal_dist[3 * idx + 1] = gv;
+            p.v_normal_dist[3 * idx + 2] = gv;
+        }
+        return;
+    }
 
     uint row_b = batch_idx;
     if ((p.in_flags & kInCam) != 0)
         row_b = uint(int(i64mem_get(p.camera_indices[batch_idx])));
-
-    float v_losses[kNRaw];
-    for (int i = 0; i < kNRaw; i++) {
+    if (tid < uint(kNRaw)) {
+        int i = int(tid);
         float temp = 0.0f;
         int which = _ms_add_which(i);
         if (which == 0 || which == 2) temp += p.losses[i];
         if (which == 1 || which == 2)
             temp += p.losses[(row_b + 1) * uint(kNRaw) + i];
-        v_losses[i] = temp;
+        _ms_vloss[i] = temp;
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (pixel_idx >= p.ppi) return;
+
+    int x_dst = int(pixel_idx % uint(p.W_render));
+    int y_dst = int(pixel_idx / uint(p.W_render));
+
+    float v_losses[kNRaw];
+    [ForceUnroll]
+    for (int i = 0; i < kNRaw; i++) v_losses[i] = _ms_vloss[i];
 
     float3 render_rgb, ref_rgb, render_normal, depth_normal, ref_normal_v;
     float3 rgb_dist, normal_dist, median_normal;
@@ -659,20 +950,37 @@ void ms_downsample_f(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                      uniform MsDownParams p) {
     uint pix = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
     bool active = pix < uint(p.B * p.lsH * p.lsW);
+    if (p.C == 3) {
+        float3 out3 = float3(0.0f);
+        if (active) {
+            uint bid, yid, xid;
+            _ms_ls_pixel(pix, p.B, p.lsH, p.lsW, bid, yid, xid);
+            uint y0 = min(2 * yid, uint(p.hsH - 1)), y1 = min(2 * yid + 1, uint(p.hsH - 1));
+            uint x0 = min(2 * xid, uint(p.hsW - 1)), x1 = min(2 * xid + 1, uint(p.hsW - 1));
+            gindex_t base = ((gindex_t)bid * p.hsH) * (gindex_t)p.hsW;
+            out3 = 0.25f * (rgb_load3(p.hs, base + y0 * p.hsW + x0, p.hs_fmt) +
+                            rgb_load3(p.hs, base + y0 * p.hsW + x1, p.hs_fmt) +
+                            rgb_load3(p.hs, base + y1 * p.hsW + x0, p.hs_fmt) +
+                            rgb_load3(p.hs, base + y1 * p.hsW + x1, p.hs_fmt));
+        }
+        rgb_store3(p.ls, pix, out3, p.ls_fmt, active);
+        return;
+    }
     uint bid, yid, xid;
     _ms_ls_pixel(active ? pix : 0u, p.B, p.lsH, p.lsW, bid, yid, xid);
-    // Clamp the odd-row/col tail (a floor-halved dst never reads it when the
-    // src dim is even; clamping keeps the odd-dim edge case in-bounds).
+    // Clamp odd-row/col tail so odd source dimensions stay in-bounds.
     uint y0 = min(2 * yid, uint(p.hsH - 1)), y1 = min(2 * yid + 1, uint(p.hsH - 1));
     uint x0 = min(2 * xid, uint(p.hsW - 1)), x1 = min(2 * xid + 1, uint(p.hsW - 1));
     float out[3] = { 0.0f, 0.0f, 0.0f };
-    for (int c = 0; c < p.C; c++) {
+    if (active) {
         gindex_t base = ((gindex_t)bid * p.hsH) * (gindex_t)p.hsW;
-        float v = rgb_load1(p.hs, ((base + y0 * p.hsW + x0)) * p.C + c, p.hs_fmt) +
-                  rgb_load1(p.hs, ((base + y0 * p.hsW + x1)) * p.C + c, p.hs_fmt) +
-                  rgb_load1(p.hs, ((base + y1 * p.hsW + x0)) * p.C + c, p.hs_fmt) +
-                  rgb_load1(p.hs, ((base + y1 * p.hsW + x1)) * p.C + c, p.hs_fmt);
-        out[c] = 0.25f * v;
+        for (int c = 0; c < p.C; c++) {
+            float v = rgb_load1(p.hs, ((base + y0 * p.hsW + x0)) * p.C + c, p.hs_fmt) +
+                      rgb_load1(p.hs, ((base + y0 * p.hsW + x1)) * p.C + c, p.hs_fmt) +
+                      rgb_load1(p.hs, ((base + y1 * p.hsW + x0)) * p.C + c, p.hs_fmt) +
+                      rgb_load1(p.hs, ((base + y1 * p.hsW + x1)) * p.C + c, p.hs_fmt);
+            out[c] = 0.25f * v;
+        }
     }
     _ms_store_ls(p.ls, pix, p.C, out, p.ls_fmt, active);
 }
@@ -799,17 +1107,23 @@ void ms_upsample_f(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint yid = wg.y * 16 + (tid / 16u);
     uint bid = wg.z;
     if (yid >= uint(p.hsH) || xid >= uint(p.hsW)) return;
+    uint us = uint(p.scale);
+    uint yl, xl;
+    if ((us & (us - 1u)) == 0u) {
+        uint sh = firstbithigh(us);
+        yl = yid >> sh;
+        xl = xid >> sh;
+    } else {
+        yl = yid / us;
+        xl = xid / us;
+    }
+    bool ls_ok = yl < uint(p.lsH) && xl < uint(p.lsW);
+    gindex_t hbase = (((gindex_t)bid * p.hsH + yid) * (gindex_t)p.hsW + xid) * p.C;
+    gindex_t lbase = (((gindex_t)bid * p.lsH + yl) * (gindex_t)p.lsW + xl) * p.C;
     for (int c = 0; c < p.C; c++) {
-        gindex_t hidx = (((gindex_t)bid * p.hsH + yid) * (gindex_t)p.hsW + xid) *
-                           p.C + c;
-        float v = (p.a == 0.0f) ? 0.0f : p.a * p.hs[hidx];
-        uint yl = yid / uint(p.scale), xl = xid / uint(p.scale);
-        if (yl < uint(p.lsH) && xl < uint(p.lsW)) {
-            gindex_t lidx =
-                (((gindex_t)bid * p.lsH + yl) * (gindex_t)p.lsW + xl) * p.C + c;
-            v += p.b * p.ls[lidx];
-        }
-        p.hs[hidx] = v;
+        float v = (p.a == 0.0f) ? 0.0f : p.a * p.hs[hbase + c];
+        if (ls_ok) v += p.b * p.ls[lbase + c];
+        p.hs[hbase + c] = v;
     }
 }
 

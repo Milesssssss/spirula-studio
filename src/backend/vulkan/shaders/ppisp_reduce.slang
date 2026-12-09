@@ -1,21 +1,19 @@
-// Preserve the original binary-tree sum while finishing inside subgroups.
-groupshared float _ppr_scratch[kPpispReduceThreads];
+// Subgroup + single-barrier workgroup sum for PPISP parameter reductions.
+static const uint kPprMaxWaves = 32u;  // 256 / 8
+groupshared float _ppr_scratch[kPprMaxWaves];
 
 [ForceInline]
 float ppisp_reduce_sum(float value, uint tid) {
-    GroupMemoryBarrierWithGroupSync();
-    _ppr_scratch[tid] = value;
-    GroupMemoryBarrierWithGroupSync();
     const uint width = WaveGetLaneCount();
-    for (uint s = kPpispReduceThreads / 2; s >= width; s >>= 1) {
-        if (tid < s) _ppr_scratch[tid] += _ppr_scratch[tid + s];
-        GroupMemoryBarrierWithGroupSync();
+    const uint nwaves = kPpispReduceThreads / width;
+    float wsum = WaveActiveSum(value);
+    if (nwaves <= 1u) return wsum;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveIsFirstLane()) _ppr_scratch[tid / width] = wsum;
+    GroupMemoryBarrierWithGroupSync();
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint w = 0u; w < nwaves; w++) total += _ppr_scratch[w];
     }
-    const uint lane = WaveGetLaneIndex();
-    float sum = _ppr_scratch[lane];
-    for (uint s = min(kPpispReduceThreads / 2, width / 2); s > 0; s >>= 1) {
-        float other = WaveReadLaneAt(sum, min(lane + s, width - 1));
-        if (lane < s) sum += other;
-    }
-    return sum;
+    return total;
 }
