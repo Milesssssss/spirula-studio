@@ -1094,67 +1094,127 @@ struct BtTaps {
     int r;
 };
 
-// Forward: out = B(m img1) / B(m) and norm = B(m), m the kept pixels (in the
-// image, unmasked, unclipped). Adjoint: out += m B^T g, g already over norm.
-// The adjoint is its own pass because it needs g beyond a tile.
+// Forward: out = B(m img1) / B(m) (planar [3, H, W]) and norm = B(m).
+// Adjoint: out += m (g_unblur + B^T g_blur), coalesced float3 RMW.
+constexpr int kBtBlurX = 32;
+constexpr int kBtBlurY = 16;
+constexpr int kBtBlurThreads = kBtBlurX * kBtBlurY;
+
 template<bool adjoint, int kF1 = -1, int kF2 = -1>
-__global__ void _ssim_bt_blur_kernel(
-    int B, int H, int W, SsimImg img1, SsimImg img2, const uint8_t* __restrict__ masks,
-    int B_mask, int H_mask, int W_mask, float sat, const float* __restrict__ g,
+__global__ void __launch_bounds__(kBtBlurThreads) _ssim_bt_blur_kernel(
+    int b, int H, int W, SsimImg img1, SsimImg img2, const uint8_t* __restrict__ masks,
+    int B_mask, int H_mask, int W_mask, float sat,
+    const float* __restrict__ g_blur, const float* __restrict__ g_unblur,
     BtTaps t, float* __restrict__ out, float* __restrict__ norm
 ) {
     if constexpr (kF1 >= 0) img1.f = (PixelFormat)kF1;
     if constexpr (kF2 >= 0) img2.f = (PixelFormat)kF2;
-    constexpr int kMax = BT_T + 2 * BT_R;
+    constexpr int kMaxX = kBtBlurX + 2 * BT_R;
+    constexpr int kMaxY = kBtBlurY + 2 * BT_R;
     constexpr int kC = adjoint ? 3 : 4;
-    __shared__ float st[kMax * kMax * kC];
-    __shared__ float sh[kMax * BT_T * kC];
-    const int S = BT_T + 2 * t.r;
-    const int b = blockIdx.z;
-    const int x0 = blockIdx.x * BT_T - t.r, y0 = blockIdx.y * BT_T - t.r;
-    const int tid = threadIdx.x;
-    for (int i = tid; i < S * S; i += BT_T * BT_T) {
-        int x = x0 + i % S, y = y0 + i / S;
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if ((unsigned)x < (unsigned)W && (unsigned)y < (unsigned)H) {
-            size_t p = ((size_t)b * H + y) * W + x;
+    __shared__ float st[kC][kMaxY * kMaxX];
+    __shared__ float sh[kC][kMaxY * kBtBlurX];
+    const int sx = kBtBlurX + 2 * t.r, sy = kBtBlurY + 2 * t.r;
+    const int x0 = (int)blockIdx.x * kBtBlurX - t.r;
+    const int y0 = (int)blockIdx.y * kBtBlurY - t.r;
+    const int tid = (int)threadIdx.x;
+    const size_t HW = (size_t)H * W;
+    bool any_active = false;
+    for (int i = tid; i < sx * sy; i += kBtBlurThreads) {
+        const int lx = i % sx, ly = i / sx;
+        const int gx = x0 + lx, gy = y0 + ly;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if ((unsigned)gx < (unsigned)W && (unsigned)gy < (unsigned)H) {
             if constexpr (adjoint) {
-                for (int c = 0; c < 3; ++c) v[c] = g[p * 3 + c];
-            } else if (get_pix_mask(img1, img2, sat, masks, b, y, x, B_mask, H_mask,
+                const size_t pl = (size_t)gy * W + gx;
+                v0 = g_blur[pl]; v1 = g_blur[HW + pl]; v2 = g_blur[2 * HW + pl];
+                if (v0 != 0.0f || v1 != 0.0f || v2 != 0.0f) any_active = true;
+            } else if (get_pix_mask(img1, img2, sat, masks, b, gy, gx, B_mask, H_mask,
                                     W_mask, H, W)) {
-                for (int c = 0; c < 3; ++c) v[c] = pixel_load1(img1.p, img1.f, p * 3 + c);
-                v[3] = 1.0f;
+                const size_t pg = ((size_t)b * H + gy) * W + gx;
+                const float3 px = pixel_load3(img1.p, img1.f, pg);
+                v0 = px.x; v1 = px.y; v2 = px.z; v3 = 1.0f;
+                any_active = true;
             }
         }
-        for (int c = 0; c < kC; ++c) st[i * kC + c] = v[c];
+        st[0][i] = v0; st[1][i] = v1; st[2][i] = v2;
+        if constexpr (!adjoint) st[3][i] = v3;
     }
-    __syncthreads();
-    for (int i = tid; i < S * BT_T; i += BT_T * BT_T) {
-        int ly = i / BT_T, lx = i % BT_T;
-        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int d = -t.r; d <= t.r; ++d) {
-            float w = t.w[abs(d)];
-            for (int c = 0; c < kC; ++c) a[c] += w * st[(ly * S + lx + t.r + d) * kC + c];
+    const int tx = tid & (kBtBlurX - 1), ty = tid >> 5;
+    const int x = (int)blockIdx.x * kBtBlurX + tx;
+    const int y = (int)blockIdx.y * kBtBlurY + ty;
+    if (!__syncthreads_or(any_active)) {
+        if (x < W && y < H) {
+            const size_t pl = (size_t)y * W + x;
+            if constexpr (adjoint) {
+                if (get_pix_mask(img1, img2, sat, masks, b, y, x, B_mask, H_mask, W_mask, H, W)) {
+                    const float u0 = g_unblur[pl];
+                    const float u1 = g_unblur[HW + pl];
+                    const float u2 = g_unblur[2 * HW + pl];
+                    if (u0 != 0.0f || u1 != 0.0f || u2 != 0.0f) {
+                        const size_t pg = ((size_t)b * H + y) * W + x;
+                        float3* dst = reinterpret_cast<float3*>(out) + pg;
+                        float3 cur = *dst;
+                        cur.x += u0; cur.y += u1; cur.z += u2;
+                        *dst = cur;
+                    }
+                }
+            } else {
+                out[pl] = 0.0f; out[HW + pl] = 0.0f; out[2 * HW + pl] = 0.0f;
+                norm[pl] = 0.0f;
+            }
         }
-        for (int c = 0; c < kC; ++c) sh[i * kC + c] = a[c];
+        return;
+    }
+    const float w0 = t.w[0];
+    for (int i = tid; i < sy * kBtBlurX; i += kBtBlurThreads) {
+        const int ly = i / kBtBlurX, lx = i % kBtBlurX;
+        const int row = ly * sx + lx + t.r;
+        float a0 = w0 * st[0][row], a1 = w0 * st[1][row], a2 = w0 * st[2][row];
+        float a3 = 0.0f;
+        if constexpr (!adjoint) a3 = w0 * st[3][row];
+        for (int d = 1; d <= t.r; ++d) {
+            const float w = t.w[d];
+            a0 += w * (st[0][row - d] + st[0][row + d]);
+            a1 += w * (st[1][row - d] + st[1][row + d]);
+            a2 += w * (st[2][row - d] + st[2][row + d]);
+            if constexpr (!adjoint) a3 += w * (st[3][row - d] + st[3][row + d]);
+        }
+        sh[0][i] = a0; sh[1][i] = a1; sh[2][i] = a2;
+        if constexpr (!adjoint) sh[3][i] = a3;
     }
     __syncthreads();
-    const int tx = tid % BT_T, ty = tid / BT_T;
-    const int x = blockIdx.x * BT_T + tx, y = blockIdx.y * BT_T + ty;
     if (x >= W || y >= H) return;
-    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int d = -t.r; d <= t.r; ++d) {
-        float w = t.w[abs(d)];
-        for (int c = 0; c < kC; ++c) a[c] += w * sh[((ty + t.r + d) * BT_T + tx) * kC + c];
+    const int c0 = (ty + t.r) * kBtBlurX + tx;
+    float a0 = w0 * sh[0][c0], a1 = w0 * sh[1][c0], a2 = w0 * sh[2][c0];
+    float a3 = 0.0f;
+    if constexpr (!adjoint) a3 = w0 * sh[3][c0];
+    for (int d = 1; d <= t.r; ++d) {
+        const float w = t.w[d];
+        const int cl = (ty + t.r - d) * kBtBlurX + tx;
+        const int cr = (ty + t.r + d) * kBtBlurX + tx;
+        a0 += w * (sh[0][cl] + sh[0][cr]);
+        a1 += w * (sh[1][cl] + sh[1][cr]);
+        a2 += w * (sh[2][cl] + sh[2][cr]);
+        if constexpr (!adjoint) a3 += w * (sh[3][cl] + sh[3][cr]);
     }
-    size_t p = ((size_t)b * H + y) * W + x;
+    const size_t pl = (size_t)y * W + x;
     if constexpr (adjoint) {
-        if (get_pix_mask(img1, img2, sat, masks, b, y, x, B_mask, H_mask, W_mask, H, W))
-            for (int c = 0; c < 3; ++c) out[p * 3 + c] += a[c];
+        if (get_pix_mask(img1, img2, sat, masks, b, y, x, B_mask, H_mask, W_mask, H, W)) {
+            const size_t pg = ((size_t)b * H + y) * W + x;
+            float3* dst = reinterpret_cast<float3*>(out) + pg;
+            float3 cur = *dst;
+            cur.x = (cur.x + g_unblur[pl]) + a0;
+            cur.y = (cur.y + g_unblur[HW + pl]) + a1;
+            cur.z = (cur.z + g_unblur[2 * HW + pl]) + a2;
+            *dst = cur;
+        }
     } else {
-        float n = a[3] > 0.0f ? 1.0f / a[3] : 0.0f;
-        for (int c = 0; c < 3; ++c) out[p * 3 + c] = a[c] * n;
-        norm[p] = a[3];
+        const float inv = a3 > 0.0f ? 1.0f / a3 : 0.0f;
+        out[pl] = a0 * inv;
+        out[HW + pl] = a1 * inv;
+        out[2 * HW + pl] = a2 * inv;
+        norm[pl] = a3;
     }
 }
 
@@ -1174,224 +1234,302 @@ __device__ __forceinline__ float _bt_ssim(float mu1, float mu2, float s11, float
     return (C * D) / (A * Bv);
 }
 
-// The render's window sums wait in registers while the blurred render's take
-// the same shared buffer: 30 KB at T = 16. T = 24 (47.7 KB) needs 198
-// registers here, one block per SM, and ran 10% slower; Vulkan takes it.
-template<int T, int kF1 = -1, int kF2 = -1>
-__global__ void __launch_bounds__(256) _ssim_bt_kernel(
-    int B, int H, int W,
+// Two-stage 1x-halo blur-tolerant SSIM (32x16 tiles, 1 output pixel/thread):
+// eliminates the 5.06x double-halo blowup and 2.64x redundant _bt_ssim work.
+constexpr int kBtStageX = 32;
+constexpr int kBtStageY = 16;
+constexpr int kBtStageThreads = kBtStageX * kBtStageY;
+constexpr int kBtStageLX = kBtStageX + 2 * HALO;
+constexpr int kBtStageLY = kBtStageY + 2 * HALO;
+
+template<int kF1 = -1, int kF2 = -1>
+__global__ void __launch_bounds__(kBtStageThreads) _ssim_bt_fwd_adj_kernel(
+    int B, int b, int ci, int H, int W,
     SsimImg img1, SsimImg img2,
-    const float* __restrict__ blurred,   // [B, H, W, 3] B img1
-    const float* __restrict__ norm,      // [B, H, W] the blur's kept weight
+    const float* __restrict__ blurred,
     const uint8_t* __restrict__ masks,
     int B_mask, int H_mask, int W_mask,
-    float sat,
-    const float* __restrict__ mask_w,
+    float sat, const float* __restrict__ mask_w,
     float dL_dmap,
-    float* __restrict__ dL_dimg1,        // [B, H, W, 3], accumulated
-    float* __restrict__ g_blur,          // [B, H, W, 3], written
+    float* __restrict__ adj0,
+    float* __restrict__ adj1,
     float* __restrict__ out_val,
-    float map_weight,
-    float* __restrict__ loss_map,
-    int map_mode
+    float map_weight, float* __restrict__ loss_map, int map_mode
 ) {
     if constexpr (kF1 >= 0) img1.f = (PixelFormat)kF1;
     if constexpr (kF2 >= 0) img2.f = (PixelFormat)kF2;
-    constexpr int kThreads = 256;
-    constexpr int S = T + 2 * HALO, L = T + 4 * HALO;
-    constexpr int NW = (S * S + kThreads - 1) / kThreads;
-    __shared__ float sm[2 * L * L + 5 * L * S];
-    __shared__ float smap[T * T];
-    // get_pix_mask over the L tile, one bit a pixel: it was evaluated ~10x per pixel.
-    __shared__ uint32_t keep_bits[(L * L + 31) / 32];
-    const int tid = threadIdx.x;
-    const int b = blockIdx.z;
-    const int sx0 = blockIdx.x * T, sy0 = blockIdx.y * T;
-    auto kept = [&](int i) { return ((keep_bits[i >> 5] >> (i & 31)) & 1u) != 0u; };
-    float* lm_out = map_mode != 0 ? loss_map : nullptr;
-    const float grad = dL_dmap / (3.0f * B * W * H);
-    float* tile = sm;                       // [L][L][2]
-    float* xc = sm + 2 * L * L;             // [L][S][5]
-    // Unblurred adjoints overwrite the tile in pass 1 (its window loop reads
-    // only the sums); the blurred ones follow once the sums are done.
-    float* adj = sm;                        // [3][S][S]
-    float* adjb = sm + 2 * L * L;           // [3][S][S]
-    float* scr = adjb + 3 * S * S;          // [S][T][3]
-    float val = 0.0f;
+    const int tid = (int)threadIdx.x;
+    const int tx = tid & (kBtStageX - 1);
+    const int ty = tid >> 5;
+    const int sx0 = (int)blockIdx.x * kBtStageX;
+    const int sy0 = (int)blockIdx.y * kBtStageY;
+    const int px = sx0 + tx, py = sy0 + ty;
+    const bool in_out = (px < W && py < H);
+    const size_t HW = (size_t)H * W;
 
-    for (int i0 = 0; i0 < L * L; i0 += kThreads) {
+    __shared__ uint32_t keep_bits[(kBtStageLX * kBtStageLY + 31) / 32];
+    bool any_kept = false;
+    for (int i0 = 0; i0 < kBtStageLX * kBtStageLY; i0 += kBtStageThreads) {
         const int i = i0 + tid;
-        const bool k = i < L * L &&
-            get_pix_mask(img1, img2, sat, masks, b, sy0 + i / L - 2 * HALO,
-                         sx0 + i % L - 2 * HALO, B_mask, H_mask, W_mask, H, W);
+        bool k = false;
+        if (i < kBtStageLX * kBtStageLY) {
+            const int gx = sx0 + i % kBtStageLX - HALO;
+            const int gy = sy0 + i / kBtStageLX - HALO;
+            if ((unsigned)gx < (unsigned)W && (unsigned)gy < (unsigned)H)
+                k = get_pix_mask(img1, img2, sat, masks, b, gy, gx, B_mask, H_mask, W_mask, H, W);
+        }
+        any_kept = any_kept || k;
         const uint32_t bits = __ballot_sync(0xffffffffu, k);
-        if ((tid & 31) == 0 && i < L * L) keep_bits[i >> 5] = bits;
+        if ((tid & 31) == 0 && i < kBtStageLX * kBtStageLY) keep_bits[i >> 5] = bits;
+    }
+    if (!__syncthreads_or(any_kept)) {
+        if (in_out && adj0 != nullptr) {
+            const size_t pl = (size_t)py * W + px;
+            adj0[pl] = 0.0f; adj0[HW + pl] = 0.0f; adj0[2 * HW + pl] = 0.0f;
+            adj1[pl] = 0.0f; adj1[HW + pl] = 0.0f; adj1[2 * HW + pl] = 0.0f;
+        }
+        if (out_val != nullptr && tid == 0) {
+            const int nx = min(kBtStageX, W - sx0);
+            const int ny = min(kBtStageY, H - sy0);
+            if (nx > 0 && ny > 0)
+                atomicAdd(out_val, (float)(nx * ny) / (3.0f * (float)B * (float)H * (float)W));
+        }
+        return;
+    }
+    auto kept = [&](int i) { return ((keep_bits[i >> 5] >> (i & 31)) & 1u) != 0u; };
+
+    __shared__ float sh_x[kBtStageLY * kBtStageLX];
+    __shared__ float sh_y[kBtStageLY * kBtStageLX];
+    __shared__ float sh_h[5][kBtStageLY * kBtStageX];
+
+    for (int i = tid; i < kBtStageLX * kBtStageLY; i += kBtStageThreads) {
+        const int gx = sx0 + i % kBtStageLX - HALO;
+        const int gy = sy0 + i / kBtStageLX - HALO;
+        const bool k = kept(i);
+        sh_x[i] = k ? get_pix_value(img1, b, gy, gx, ci, H, W) : 0.0f;
+        sh_y[i] = k ? get_pix_value(img2, b, gy, gx, ci, H, W) : 0.0f;
+    }
+    __syncthreads();
+    for (int l = tid; l < kBtStageLY * kBtStageX; l += kBtStageThreads) {
+        const int ly = l / kBtStageX, lx = l % kBtStageX + HALO;
+        const int row = ly * kBtStageLX + lx;
+        const float w0 = cGauss[HALO];
+        const float X0 = sh_x[row], Y0 = sh_y[row];
+        float s0 = X0 * w0, s1 = X0 * X0 * w0, s2 = X0 * Y0 * w0, s3 = Y0 * w0, s4 = Y0 * Y0 * w0;
+        #pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            const float xl = sh_x[row - d], xr = sh_x[row + d];
+            const float yl = sh_y[row - d], yr = sh_y[row + d];
+            s0 += (xl + xr) * w;
+            s1 += (xl * xl + xr * xr) * w;
+            s2 += (xl * yl + xr * yr) * w;
+            s3 += (yl + yr) * w;
+            s4 += (yl * yl + yr * yr) * w;
+        }
+        sh_h[0][l] = s0; sh_h[1][l] = s1; sh_h[2][l] = s2; sh_h[3][l] = s3; sh_h[4][l] = s4;
+    }
+    __syncthreads();
+    float m[5];
+    {
+        const float w0 = cGauss[HALO];
+        const int c = (ty + HALO) * kBtStageX + tx;
+        #pragma unroll
+        for (int j = 0; j < 5; ++j) m[j] = sh_h[j][c] * w0;
+        #pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            const int cl = (ty + HALO - d) * kBtStageX + tx;
+            const int cr = (ty + HALO + d) * kBtStageX + tx;
+            #pragma unroll
+            for (int j = 0; j < 5; ++j) m[j] += (sh_h[j][cl] + sh_h[j][cr]) * w;
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < kBtStageLX * kBtStageLY; i += kBtStageThreads) {
+        const int gx = sx0 + i % kBtStageLX - HALO;
+        const int gy = sy0 + i / kBtStageLX - HALO;
+        sh_x[i] = kept(i) ? blurred[(size_t)ci * HW + (size_t)gy * W + gx] : 0.0f;
+    }
+    __syncthreads();
+    for (int l = tid; l < kBtStageLY * kBtStageX; l += kBtStageThreads) {
+        const int ly = l / kBtStageX, lx = l % kBtStageX + HALO;
+        const int row = ly * kBtStageLX + lx;
+        const float w0 = cGauss[HALO];
+        const float B0 = sh_x[row], Y0 = sh_y[row];
+        float s0 = B0 * w0, s1 = B0 * B0 * w0, s2 = B0 * Y0 * w0;
+        #pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            const float bl = sh_x[row - d], br = sh_x[row + d];
+            const float yl = sh_y[row - d], yr = sh_y[row + d];
+            s0 += (bl + br) * w;
+            s1 += (bl * bl + br * br) * w;
+            s2 += (bl * yl + br * yr) * w;
+        }
+        sh_h[0][l] = s0; sh_h[1][l] = s1; sh_h[2][l] = s2;
+    }
+    __syncthreads();
+
+    float val = 0.0f;
+    if (in_out) {
+        float sb[3];
+        const float w0 = cGauss[HALO];
+        const int c = (ty + HALO) * kBtStageX + tx;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) sb[j] = sh_h[j][c] * w0;
+        #pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            const int cl = (ty + HALO - d) * kBtStageX + tx;
+            const int cr = (ty + HALO + d) * kBtStageX + tx;
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) sb[j] += (sh_h[j][cl] + sh_h[j][cr]) * w;
+        }
+        const size_t pl = (size_t)py * W + px;
+        const size_t pg = (size_t)b * HW + pl;
+        const bool cmask = kept((ty + HALO) * kBtStageLX + tx + HALO);
+        if (!cmask) {
+            val = 1.0f;
+            if (adj0 != nullptr) {
+                adj0[pl] = 0.0f; adj0[HW + pl] = 0.0f; adj0[2 * HW + pl] = 0.0f;
+                adj1[pl] = 0.0f; adj1[HW + pl] = 0.0f; adj1[2 * HW + pl] = 0.0f;
+            }
+        } else {
+            const float inv_cov = mask_w != nullptr ? 1.0f / fmaxf(mask_w[pg], 1e-6f) : 1.0f;
+            const float mx = m[0] * inv_cov, my = m[3] * inv_cov;
+            const float syy = m[4] * inv_cov - my * my;
+            const float sxx = m[1] * inv_cov - mx * mx, sxy = m[2] * inv_cov - mx * my;
+            const float mb = sb[0] * inv_cov;
+            const float sbb = sb[1] * inv_cov - mb * mb, sby = sb[2] * inv_cov - mb * my;
+            float cs0, cs1, a0, a1, a2, b0, b1, b2;
+            const float S0 = _bt_ssim(mx, my, sxx, syy, sxy, a0, a1, a2, cs0);
+            const float S1 = _bt_ssim(mb, my, sbb, syy, sby, b0, b1, b2, cs1);
+            const float top = fmaxf(S0, S1);
+            const float e0 = __expf(BT_TEMP * (S0 - top)), e1 = __expf(BT_TEMP * (S1 - top));
+            const float w0s = e0 / (e0 + e1), w1s = 1.0f - w0s;
+            const float Sv = top + (__logf(e0 + e1) - 0.69314718f) / BT_TEMP;
+            val = Sv;
+            if (map_mode != 0 && loss_map != nullptr) {
+                float lm = Sv;
+                if (map_mode == (int)SsimLossMapMode::SsimCs) {
+                    lm = w0s * cs0 + w1s * cs1;
+                } else if (map_mode == (int)SsimLossMapMode::SsimStr) {
+                    constexpr float kC2 = 0.03f * 0.03f;
+                    const float vy = fmaxf(syy, 0.0f);
+                    lm = w0s * (2.0f * sxy + kC2) / (2.0f * sqrtf(fmaxf(sxx, 0.0f) * vy) + kC2) +
+                         w1s * (2.0f * sby + kC2) / (2.0f * sqrtf(fmaxf(sbb, 0.0f) * vy) + kC2);
+                }
+                loss_map[pg] += map_weight * ((1.0f - lm) * (1.0f / 3.0f));
+            }
+            if (adj0 != nullptr) {
+                const float gw = (dL_dmap / (3.0f * (float)B * (float)W * (float)H)) * inv_cov;
+                const float g0 = w0s * gw, g1 = w1s * gw;
+                adj0[pl] = a0 * g0; adj0[HW + pl] = a1 * g0; adj0[2 * HW + pl] = a2 * g0;
+                adj1[pl] = b0 * g1; adj1[HW + pl] = b1 * g1; adj1[2 * HW + pl] = b2 * g1;
+            }
+        }
+    }
+    if (out_val != nullptr)
+        atomicAddFVec<kBtStageThreads>(out_val, val / (3.0f * (float)B * (float)H * (float)W));
+}
+
+template<int kF1 = -1, int kF2 = -1>
+__global__ void __launch_bounds__(kBtStageThreads) _ssim_bt_bwd_conv_kernel(
+    int b, int ci, int H, int W,
+    SsimImg img1, SsimImg img2,
+    const float* __restrict__ blurred,
+    const float* __restrict__ norm,
+    const uint8_t* __restrict__ masks,
+    int B_mask, int H_mask, int W_mask,
+    float sat,
+    const float* __restrict__ adj0,
+    const float* __restrict__ adj1,
+    float* __restrict__ g_unblur,
+    float* __restrict__ g_blur
+) {
+    if constexpr (kF1 >= 0) img1.f = (PixelFormat)kF1;
+    if constexpr (kF2 >= 0) img2.f = (PixelFormat)kF2;
+    const int tid = (int)threadIdx.x;
+    const int tx = tid & (kBtStageX - 1);
+    const int ty = tid >> 5;
+    const int sx0 = (int)blockIdx.x * kBtStageX;
+    const int sy0 = (int)blockIdx.y * kBtStageY;
+    const int px = sx0 + tx, py = sy0 + ty;
+    const bool in_out = (px < W && py < H);
+    const bool keep_out = in_out &&
+        get_pix_mask(img1, img2, sat, masks, b, py, px, B_mask, H_mask, W_mask, H, W);
+    const size_t HW = (size_t)H * W;
+    const size_t pl = (size_t)py * W + px;
+    const size_t plane = (size_t)ci * HW + pl;
+    if (!__syncthreads_or(keep_out)) {
+        if (in_out) {
+            g_unblur[plane] = 0.0f;
+            g_blur[plane] = 0.0f;
+        }
+        return;
     }
 
-    for (int ci = 0; ci < 3; ++ci) {
-        float m[NW][5];   // pass 0's window sums
-        float gb[NW][3];  // the blurred branch's adjoints
-        // Pass 0: the render and the reference. Pass 1: the blurred render.
-        for (int pass = 0; pass < 2; ++pass) {
-            __syncthreads();
-            for (int i = tid; i < L * L; i += kThreads) {
-                int gy = sy0 + i / L - 2 * HALO, gx = sx0 + i % L - 2 * HALO;
-                bool keep = kept(i);
-                float X = 0.0f;
-                if (keep && (unsigned)gx < (unsigned)W && (unsigned)gy < (unsigned)H)
-                    X = pass == 0 ? get_pix_value(img1, b, gy, gx, ci, H, W)
-                                  : blurred[(((size_t)b * H + gy) * W + gx) * 3 + ci];
-                tile[i * 2] = X;
-                if (pass == 0)
-                    tile[i * 2 + 1] = keep ? get_pix_value(img2, b, gy, gx, ci, H, W) : 0.0f;
-            }
-            __syncthreads();
-            // Pass 1 needs only the blurred render's three sums; y's are kept.
-            const int nk = pass == 0 ? 5 : 3;
-            for (int l = tid; l < S * L; l += kThreads) {
-                int lx = l % S + HALO, ly = l / S;
-                float s[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    float w = cGauss[HALO - abs(d)];
-                    float X = tile[(ly * L + lx + d) * 2];
-                    float Y = tile[(ly * L + lx + d) * 2 + 1];
-                    s[0] += X * w;
-                    s[1] += X * X * w;
-                    s[2] += X * Y * w;
-                    if (pass == 0) {
-                        s[3] += Y * w;
-                        s[4] += Y * Y * w;
-                    }
-                }
-                #pragma unroll
-                for (int k = 0; k < 5; ++k)
-                    if (k < nk) xc[(ly * S + lx - HALO) * 5 + k] = s[k];
-            }
-            __syncthreads();
-            #pragma unroll
-            for (int k = 0; k < NW; ++k) {
-                int l = tid + k * kThreads;
-                if (l >= S * S) break;
-                int lx = l % S, ly = l / S + HALO;
-                float s[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    float w = cGauss[HALO - abs(d)];
-                    #pragma unroll
-                    for (int j = 0; j < 5; ++j)
-                        if (j < nk) s[j] += xc[((ly + d) * S + lx) * 5 + j] * w;
-                }
-                if (pass == 0) {
-                    #pragma unroll
-                    for (int j = 0; j < 5; ++j) m[k][j] = s[j];
-                    continue;
-                }
-                int cy = sy0 + ly - 2 * HALO, cx = sx0 + lx - HALO;
-                bool in = (unsigned)cx < (unsigned)W && (unsigned)cy < (unsigned)H;
-                float inv_cov = 1.0f;
-                if (mask_w != nullptr && in)
-                    inv_cov = 1.0f / fmaxf(mask_w[((size_t)b * H + cy) * W + cx], 1e-6f);
-                float mx = m[k][0] * inv_cov, my = m[k][3] * inv_cov;
-                float syy = m[k][4] * inv_cov - my * my;
-                float sxx = m[k][1] * inv_cov - mx * mx, sxy = m[k][2] * inv_cov - mx * my;
-                float mb = s[0] * inv_cov;
-                float sbb = s[1] * inv_cov - mb * mb, sby = s[2] * inv_cov - mb * my;
-                float cs0, cs1, a0, a1, a2;
-                float S0 = _bt_ssim(mx, my, sxx, syy, sxy, a0, a1, a2, cs0);
-                float S1 = _bt_ssim(mb, my, sbb, syy, sby, gb[k][0], gb[k][1], gb[k][2], cs1);
-                float top = fmaxf(S0, S1);
-                float e0 = __expf(BT_TEMP * (S0 - top)), e1 = __expf(BT_TEMP * (S1 - top));
-                float w0 = e0 / (e0 + e1), w1 = 1.0f - w0;
-                // ln 2 off, so two equal branches score what either does.
-                float Sv = top + (__logf(e0 + e1) - 0.69314718f) / BT_TEMP;
-                bool cmask = !in || kept(ly * L + lx + HALO);
-                if (lx >= HALO && lx < HALO + T && ly >= 2 * HALO && ly < 2 * HALO + T && in) {
-                    if (lm_out) {
-                        float lm = Sv;
-                        if (map_mode == (int)SsimLossMapMode::SsimCs) {
-                            lm = w0 * cs0 + w1 * cs1;
-                        } else if (map_mode == (int)SsimLossMapMode::SsimStr) {
-                            constexpr float kC2 = 0.03f * 0.03f;
-                            float vy = fmaxf(syy, 0.0f);
-                            lm = w0 * (2.0f * sxy + kC2) / (2.0f * sqrtf(fmaxf(sxx, 0.0f) * vy) + kC2) +
-                                 w1 * (2.0f * sby + kC2) / (2.0f * sqrtf(fmaxf(sbb, 0.0f) * vy) + kC2);
-                        }
-                        if (!cmask) lm = 1.0f;
-                        int r = (ly - 2 * HALO) * T + lx - HALO;
-                        smap[r] = ci == 0 ? lm : smap[r] + lm;
-                    }
-                    val += cmask ? Sv : 1.0f;
-                }
-                // As in the plain kernel: no gradient from a dropped window.
-                float gw = (in && cmask) ? grad * inv_cov : 0.0f;
-                adj[l] = a0 * w0 * gw;
-                adj[S * S + l] = a1 * w0 * gw;
-                adj[2 * S * S + l] = a2 * w0 * gw;
-                gb[k][0] *= w1 * gw; gb[k][1] *= w1 * gw; gb[k][2] *= w1 * gw;
-            }
+    __shared__ float sh_in[3][kBtStageLY * kBtStageLX];
+    __shared__ float sh_h[3][kBtStageLY * kBtStageX];
+    const float Y = keep_out ? get_pix_value(img2, b, py, px, ci, H, W) : 0.0f;
+
+    #pragma unroll
+    for (int br = 0; br < 2; ++br) {
+        const float* src = (br == 0) ? adj0 : adj1;
+        for (int i = tid; i < kBtStageLX * kBtStageLY; i += kBtStageThreads) {
+            const int gx = sx0 + i % kBtStageLX - HALO;
+            const int gy = sy0 + i / kBtStageLX - HALO;
+            const bool in = (unsigned)gx < (unsigned)W && (unsigned)gy < (unsigned)H;
+            const size_t sl = (size_t)gy * W + gx;
+            sh_in[0][i] = in ? src[sl] : 0.0f;
+            sh_in[1][i] = in ? src[HW + sl] : 0.0f;
+            sh_in[2][i] = in ? src[2 * HW + sl] : 0.0f;
         }
         __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < NW; ++k) {
-            int l = tid + k * kThreads;
-            if (l >= S * S) break;
+        for (int l = tid; l < kBtStageLY * kBtStageX; l += kBtStageThreads) {
+            const int ly = l / kBtStageX, lx = l % kBtStageX + HALO;
+            const int row = ly * kBtStageLX + lx;
+            const float w0 = cGauss[HALO];
+            float a0 = sh_in[0][row] * w0, a1 = sh_in[1][row] * w0, a2 = sh_in[2][row] * w0;
             #pragma unroll
-            for (int j = 0; j < 3; ++j) adjb[j * S * S + l] = gb[k][j];
-        }
-        // One branch at a time, so the 24-pixel tile fits 48 KB.
-        for (int br = 0; br < 2; ++br) {
-            __syncthreads();
-            const float* g = br == 0 ? adj : adjb;
-            for (int l = tid; l < S * T; l += kThreads) {
-                int yy = l / T, cx = l % T;
-                float a[3] = {0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    float w = cGauss[HALO - abs(d)];
-                    const int o = yy * S + cx + HALO + d;
-                    #pragma unroll
-                    for (int j = 0; j < 3; ++j) a[j] += g[j * S * S + o] * w;
-                }
-                #pragma unroll
-                for (int j = 0; j < 3; ++j) scr[l * 3 + j] = a[j];
+            for (int d = 1; d <= HALO; ++d) {
+                const float w = cGauss[HALO - d];
+                a0 += (sh_in[0][row - d] + sh_in[0][row + d]) * w;
+                a1 += (sh_in[1][row - d] + sh_in[1][row + d]) * w;
+                a2 += (sh_in[2][row - d] + sh_in[2][row + d]) * w;
             }
-            __syncthreads();
-            if (dL_dimg1 == nullptr) continue;
-            for (int l = tid; l < T * T; l += kThreads) {
-                int tx = l % T, ty = l / T;
-                int px = sx0 + tx, py = sy0 + ty;
-                if (px >= W || py >= H) continue;
-                float a[3] = {0.0f, 0.0f, 0.0f};
+            sh_h[0][l] = a0; sh_h[1][l] = a1; sh_h[2][l] = a2;
+        }
+        __syncthreads();
+        if (in_out) {
+            if (!keep_out) {
+                if (br == 0) g_unblur[plane] = 0.0f;
+                else g_blur[plane] = 0.0f;
+            } else {
+                const float w0 = cGauss[HALO];
+                const int c = (ty + HALO) * kBtStageX + tx;
+                float a0 = sh_h[0][c] * w0, a1 = sh_h[1][c] * w0, a2 = sh_h[2][c] * w0;
                 #pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    float w = cGauss[HALO - abs(d)];
-                    #pragma unroll
-                    for (int j = 0; j < 3; ++j) a[j] += scr[((ty + HALO + d) * T + tx) * 3 + j] * w;
+                for (int d = 1; d <= HALO; ++d) {
+                    const float w = cGauss[HALO - d];
+                    const int cl = (ty + HALO - d) * kBtStageX + tx;
+                    const int cr = (ty + HALO + d) * kBtStageX + tx;
+                    a0 += (sh_h[0][cl] + sh_h[0][cr]) * w;
+                    a1 += (sh_h[1][cl] + sh_h[1][cr]) * w;
+                    a2 += (sh_h[2][cl] + sh_h[2][cr]) * w;
                 }
-                size_t pix = ((size_t)b * H + py) * W + px, o = pix * 3 + ci;
-                bool keep = kept((ty + 2 * HALO) * L + tx + 2 * HALO);
-                float Y = get_pix_value(img2, b, py, px, ci, H, W);
                 if (br == 0) {
-                    float X = get_pix_value(img1, b, py, px, ci, H, W);
-                    dL_dimg1[o] += keep ? a[0] + 2.0f * X * a[1] + Y * a[2] : 0.0f;
+                    const float X = get_pix_value(img1, b, py, px, ci, H, W);
+                    g_unblur[plane] = a0 + 2.0f * X * a1 + Y * a2;
                 } else {
-                    g_blur[o] = keep ? (a[0] + 2.0f * blurred[o] * a[1] + Y * a[2]) / norm[pix]
-                                     : 0.0f;
+                    g_blur[plane] = (a0 + 2.0f * blurred[plane] * a1 + Y * a2) / norm[pl];
                 }
             }
         }
+        if (br == 0) __syncthreads();
     }
-
-    if (lm_out) {
-        for (int l = tid; l < T * T; l += kThreads) {
-            int px = sx0 + l % T, py = sy0 + l / T;
-            if (px < W && py < H)
-                lm_out[((size_t)b * H + py) * W + px] += map_weight * (1.0f - smap[l] / 3.0f);
-        }
-    }
-    if (out_val)
-        atomicAddFVec<kThreads>(out_val, val / (3.0f * B * H * W));
 }
 
 
@@ -2248,13 +2386,18 @@ static void _launch_ssim_bt(
         sum += (d ? 2.0f : 1.0f) * t.w[d];
     }
     for (int d = 0; d <= t.r; ++d) t.w[d] /= sum;
-    const size_t n = (size_t)B * H * W * 3;
+    const size_t hw = (size_t)H * W;
     auto& pool = DevicePool::global();
-    float* blurred = pool.acquire_reused<float>(PoolSlot::SsimBlurred, n);
-    float* norm = pool.acquire_reused<float>(PoolSlot::SsimBlurNorm, n / 3);
-    float* g_blur = dL_dimg1 != nullptr ? pool.acquire_reused<float>(PoolSlot::SsimBlurGrad, n)
-                                        : nullptr;
-    const dim3 grid((W + BT_T - 1) / BT_T, (H + BT_T - 1) / BT_T, B);
+    float* blurred = pool.acquire_reused<float>(PoolSlot::SsimBlurred, 3 * hw);
+    float* norm = pool.acquire_reused<float>(PoolSlot::SsimBlurNorm, hw);
+    float* grad_buf = dL_dimg1 != nullptr ? pool.acquire_reused<float>(PoolSlot::SsimBlurGrad, 12 * hw)
+                                          : nullptr;
+    float* g_blur = grad_buf;
+    float* g_unblur = grad_buf != nullptr ? grad_buf + 3 * hw : nullptr;
+    float* adj0 = grad_buf != nullptr ? grad_buf + 6 * hw : nullptr;
+    float* adj1 = grad_buf != nullptr ? grad_buf + 9 * hw : nullptr;
+    const dim3 blur_grid((W + kBtBlurX - 1) / kBtBlurX, (H + kBtBlurY - 1) / kBtBlurY, 1);
+    const dim3 stage_grid((W + kBtStageX - 1) / kBtStageX, (H + kBtStageY - 1) / kBtStageY, 1);
     auto with_f1 = [&](auto&& go) {
         if (img1.f == PixelFormat::U8) go(std::integral_constant<int, (int)PixelFormat::U8>{});
         else if (img1.f == PixelFormat::F16) go(std::integral_constant<int, (int)PixelFormat::F16>{});
@@ -2268,25 +2411,30 @@ static void _launch_ssim_bt(
         });
     };
     with_f12([&](auto f1, auto f2) {
-        _ssim_bt_blur_kernel<false, decltype(f1)::value, decltype(f2)::value>
-            <<<grid, BT_T * BT_T>>>(B, H, W, img1, img2, masks, B_mask, H_mask, W_mask,
-                                    sat, nullptr, t, blurred, norm);
+        for (int b = 0; b < B; ++b) {
+            _ssim_bt_blur_kernel<false, decltype(f1)::value, decltype(f2)::value>
+                <<<blur_grid, kBtBlurThreads>>>(b, H, W, img1, img2, masks, B_mask, H_mask, W_mask,
+                                                sat, nullptr, nullptr, t, blurred, norm);
+            for (int ci = 0; ci < 3; ++ci) {
+                _ssim_bt_fwd_adj_kernel<decltype(f1)::value, decltype(f2)::value>
+                    <<<stage_grid, kBtStageThreads>>>(
+                        B, b, ci, H, W, img1, img2, blurred, masks, B_mask, H_mask, W_mask,
+                        sat, mask_w, dL_dmap, adj0, adj1, val, map_weight, map, map_mode);
+                if (dL_dimg1 != nullptr) {
+                    _ssim_bt_bwd_conv_kernel<decltype(f1)::value, decltype(f2)::value>
+                        <<<stage_grid, kBtStageThreads>>>(
+                            b, ci, H, W, img1, img2, blurred, norm, masks, B_mask, H_mask, W_mask,
+                            sat, adj0, adj1, g_unblur, g_blur);
+                }
+            }
+            if (g_blur != nullptr) {
+                _ssim_bt_blur_kernel<true, decltype(f1)::value, decltype(f2)::value>
+                    <<<blur_grid, kBtBlurThreads>>>(b, H, W, img1, img2, masks, B_mask, H_mask, W_mask,
+                                                    sat, g_blur, g_unblur, t, dL_dimg1, nullptr);
+            }
+        }
     });
     CHECK_DEVICE_ERROR(cudaGetLastError());
-    with_f12([&](auto f1, auto f2) {
-        _ssim_bt_kernel<16, decltype(f1)::value, decltype(f2)::value><<<grid, 256>>>(
-            B, H, W, img1, img2, blurred, norm, masks, B_mask, H_mask, W_mask, sat, mask_w,
-            dL_dmap, dL_dimg1, g_blur, val, map_weight, map, map_mode);
-    });
-    CHECK_DEVICE_ERROR(cudaGetLastError());
-    if (g_blur != nullptr) {
-        with_f12([&](auto f1, auto f2) {
-            _ssim_bt_blur_kernel<true, decltype(f1)::value, decltype(f2)::value>
-                <<<grid, BT_T * BT_T>>>(B, H, W, img1, img2, masks, B_mask, H_mask, W_mask,
-                                        sat, g_blur, t, dL_dimg1, nullptr);
-        });
-        CHECK_DEVICE_ERROR(cudaGetLastError());
-    }
 }
 
 // Common kernel-launch helper: write SSIM scalar to ssim_buf if non-null,

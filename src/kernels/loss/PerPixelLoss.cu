@@ -488,6 +488,261 @@ static inline void _hw_or_zero(const TorchTensorView& tv, int& H, int& W) {
     H = (int)s[1]; W = (int)s[2];
 }
 
+// RGB-only fast path: avoids 31-barrier reduction and Slang full-modality
+// autodiff when only RGB/YUV losses (plus optional mask) are active.
+static bool _ppl_is_rgb_only(
+    const TorchTensorView& ref_depth, const TorchTensorView& render_normal,
+    const TorchTensorView& depth_normal, const TorchTensorView& ref_normal,
+    const TorchTensorView& rgb_dist, const TorchTensorView& depth_dist,
+    const TorchTensorView& normal_dist, const TorchTensorView& median_depth,
+    const TorchTensorView& median_normal,
+    const FixedArray<float, (uint)LossWeightIndex::length>& w
+) {
+    if (_has(ref_depth) || _has(render_normal) || _has(depth_normal) ||
+        _has(ref_normal) || _has(rgb_dist) || _has(depth_dist) ||
+        _has(normal_dist) || _has(median_depth) || _has(median_normal))
+        return false;
+    return w.m_data[(int)LossWeightIndex::AlphaSup] == 0.0f &&
+           w.m_data[(int)LossWeightIndex::AlphaSupUnder] == 0.0f &&
+           w.m_data[(int)LossWeightIndex::AlphaReg] == 0.0f;
+}
+
+template <int kRF, int kGTF>
+__global__ void per_pixel_losses_forward_rgb_fast_kernel(
+    const size_t batch_size,
+    const size_t pixels_per_image,
+    const int W_render, const int H_render,
+    const int W_ref_alpha, const int H_ref_alpha,
+    const int64_t* __restrict__ camera_indices,
+    const void* __restrict__ render_rgb,
+    const void* __restrict__ ref_rgb,
+    const uint8_t* __restrict__ ref_alpha,
+    bool has_mask,
+    bool segment_and_ignore_mask,
+    float saturation_threshold,
+    float w_l1, float w_l2, float w_yl1, float w_yl2, float w_ul2, float w_vl2,
+    float* __restrict__ out_loss_map,
+    float* __restrict__ out_losses
+) {
+    const size_t pixel_idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t batch_idx = (size_t)blockIdx.y * blockDim.y + threadIdx.y;
+    if (batch_idx >= batch_size) return;
+    const bool inside = pixel_idx < pixels_per_image;
+    const size_t idx = batch_idx * pixels_per_image + pixel_idx;
+
+    float rgb_loss = 0.0f, rgb_l2 = 0.0f;
+    bool mask = false, alpha_over = false, alpha_under = false;
+    if (inside) {
+        bool ref_alpha_v = false, rgb_mask_v = false;
+        bool alpha_mask_v = has_mask && !segment_and_ignore_mask;
+        if (ref_alpha != nullptr) {
+            uint8_t m;
+            if (W_ref_alpha == W_render && H_ref_alpha == H_render) {
+                m = ref_alpha[idx];
+            } else {
+                const int x_dst = (int)(pixel_idx % (size_t)W_render);
+                const int y_dst = (int)(pixel_idx / (size_t)W_render);
+                m = nearest_sample_u8(ref_alpha, (int)batch_idx, x_dst, y_dst,
+                                      W_render, H_render, W_ref_alpha, H_ref_alpha);
+            }
+            ref_alpha_v = (m == 1);
+            rgb_mask_v = (m & 1) != 0;
+            if (segment_and_ignore_mask) alpha_mask_v = has_mask && (m != 0);
+        }
+        alpha_over = alpha_mask_v && !ref_alpha_v;
+        alpha_under = alpha_mask_v && ref_alpha_v;
+        mask = has_mask ? rgb_mask_v : true;
+
+        if (mask) {
+            const float3 r = render_rgb ? pixel_load3(render_rgb, (PixelFormat)kRF, idx)
+                                        : make_float3(0.f, 0.f, 0.f);
+            const float3 g = ref_rgb ? pixel_load3(ref_rgb, (PixelFormat)kGTF, idx)
+                                     : make_float3(0.f, 0.f, 0.f);
+            if (saturation_threshold > 0.0f &&
+                fminf(fminf(r.x, r.y), r.z) > saturation_threshold &&
+                fminf(fminf(g.x, g.y), g.z) > saturation_threshold) {
+                mask = false;
+            } else {
+                const float dx = r.x - g.x, dy = r.y - g.y, dz = r.z - g.z;
+                const float l1 = (fabsf(dx) + fabsf(dy) + fabsf(dz)) * (1.0f / 3.0f);
+                const float l2 = (dx * dx + dy * dy + dz * dz) * (1.0f / 3.0f);
+                rgb_loss = w_l1 * l1 + w_l2 * l2;
+                if (w_yl1 != 0.0f || w_yl2 != 0.0f || w_ul2 != 0.0f || w_vl2 != 0.0f) {
+                    const float dY = 0.299f * dx + 0.587f * dy + 0.114f * dz;
+                    const float dU = -0.14713f * dx - 0.28886f * dy + 0.436f * dz;
+                    const float dV = 0.615f * dx - 0.51499f * dy - 0.10001f * dz;
+                    rgb_loss += w_yl1 * fabsf(dY) + w_yl2 * dY * dY +
+                                w_ul2 * dU * dU + w_vl2 * dV * dV;
+                }
+                rgb_l2 = fminf(fmaxf(l2, 0.0f), 1.0f);
+            }
+        }
+        if (out_loss_map != nullptr)
+            out_loss_map[idx] = fabsf(rgb_loss);
+    }
+
+    auto block = cg::this_thread_block();
+    cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
+    const uint lane = warp.thread_rank();
+    const uint wid = block.thread_rank() / WARP_SIZE;
+    constexpr uint kWarps = 256 / WARP_SIZE;
+
+    const float v_rl = isfinite(rgb_loss) ? rgb_loss : 0.0f;
+    const float v_l2 = isfinite(rgb_l2) ? rgb_l2 : 0.0f;
+    const float w_rl = cg::reduce(warp, v_rl, cg::plus<float>());
+    const float w_r2 = cg::reduce(warp, v_l2, cg::plus<float>());
+    const uint32_t w_mask = __popc(__ballot_sync(~0u, mask));
+    const uint32_t w_over = __popc(__ballot_sync(~0u, alpha_over));
+    const uint32_t w_under = __popc(__ballot_sync(~0u, alpha_under));
+    const uint32_t w_in = __popc(__ballot_sync(~0u, inside));
+
+    __shared__ float s_rl[kWarps], s_r2[kWarps];
+    __shared__ uint32_t s_cnt[4][kWarps];
+    if (lane == 0) {
+        s_rl[wid] = w_rl;
+        s_r2[wid] = w_r2;
+        s_cnt[0][wid] = w_mask;
+        s_cnt[1][wid] = w_over;
+        s_cnt[2][wid] = w_under;
+        s_cnt[3][wid] = w_in;
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < 6) {
+        const size_t cam = camera_indices != nullptr ? (size_t)camera_indices[batch_idx] : batch_idx;
+        const size_t row = (cam + 1) * (size_t)RawLossIndex::length;
+        auto emit = [&](RawLossIndex slot, float val) {
+            if (val == 0.0f || !isfinite(val)) return;
+            const int which = atomicAddWhich(slot);
+            if (which == 0 || which == 2) atomicAdd(out_losses + (int)slot, val);
+            if (which == 1 || which == 2) atomicAdd(out_losses + row + (int)slot, val);
+        };
+        if (lane == 0) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint w = 0; w < kWarps; ++w) sum += s_rl[w];
+            emit(RawLossIndex::RgbLoss, sum);
+        } else if (lane == 1) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint w = 0; w < kWarps; ++w) sum += s_r2[w];
+            emit(RawLossIndex::RgbL2, sum);
+        } else {
+            uint32_t sum = 0;
+            #pragma unroll
+            for (uint w = 0; w < kWarps; ++w) sum += s_cnt[lane - 2][w];
+            const RawLossIndex slots[4] = {
+                RawLossIndex::MaskTotal, RawLossIndex::AlphaOverTotal,
+                RawLossIndex::AlphaUnderTotal, RawLossIndex::PixelsTotal};
+            emit(slots[lane - 2], (float)sum);
+        }
+    }
+}
+
+template <int kRF, int kGTF>
+__global__ void per_pixel_losses_backward_rgb_fast_kernel(
+    const size_t batch_size,
+    const size_t pixels_per_image,
+    const int W_render, const int H_render,
+    const int W_ref_alpha, const int H_ref_alpha,
+    const int64_t* __restrict__ camera_indices,
+    const void* __restrict__ render_rgb,
+    const void* __restrict__ ref_rgb,
+    const uint8_t* __restrict__ ref_alpha,
+    bool has_mask,
+    float saturation_threshold,
+    float w_l1, float w_l2, float w_yl1, float w_yl2, float w_ul2, float w_vl2,
+    const float* __restrict__ v_out_losses,
+    float3* __restrict__ v_render_rgb,
+    float3* __restrict__ v_ref_rgb
+) {
+    const size_t pixel_idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t batch_idx = (size_t)blockIdx.y * blockDim.y + threadIdx.y;
+    if (batch_idx >= batch_size || pixel_idx >= pixels_per_image) return;
+    const size_t idx = batch_idx * pixels_per_image + pixel_idx;
+
+    bool mask = true;
+    if (has_mask) {
+        if (ref_alpha == nullptr) {
+            mask = false;
+        } else if (W_ref_alpha == W_render && H_ref_alpha == H_render) {
+            mask = (ref_alpha[idx] & 1) != 0;
+        } else {
+            const int x_dst = (int)(pixel_idx % (size_t)W_render);
+            const int y_dst = (int)(pixel_idx / (size_t)W_render);
+            mask = (nearest_sample_u8(ref_alpha, (int)batch_idx, x_dst, y_dst,
+                                      W_render, H_render, W_ref_alpha, H_ref_alpha) & 1) != 0;
+        }
+    }
+    if (!mask) {
+        if (v_render_rgb) v_render_rgb[idx] = make_float3(0.f, 0.f, 0.f);
+        if (v_ref_rgb) v_ref_rgb[idx] = make_float3(0.f, 0.f, 0.f);
+        return;
+    }
+
+    const float3 r = render_rgb ? pixel_load3(render_rgb, (PixelFormat)kRF, idx)
+                                : make_float3(0.f, 0.f, 0.f);
+    const float3 g = ref_rgb ? pixel_load3(ref_rgb, (PixelFormat)kGTF, idx)
+                             : make_float3(0.f, 0.f, 0.f);
+    if (saturation_threshold > 0.0f &&
+        fminf(fminf(r.x, r.y), r.z) > saturation_threshold &&
+        fminf(fminf(g.x, g.y), g.z) > saturation_threshold) {
+        if (v_render_rgb) v_render_rgb[idx] = make_float3(0.f, 0.f, 0.f);
+        if (v_ref_rgb) v_ref_rgb[idx] = make_float3(0.f, 0.f, 0.f);
+        return;
+    }
+
+    const size_t loss_row = camera_indices != nullptr ? (size_t)camera_indices[batch_idx] : batch_idx;
+    const size_t base = (loss_row + 1) * (size_t)RawLossIndex::length;
+    auto load_v = [&](RawLossIndex slot) {
+        float tv = 0.0f;
+        const int which = atomicAddWhich(slot);
+        if (which == 0 || which == 2) tv += v_out_losses[(int)slot];
+        if (which == 1 || which == 2) tv += v_out_losses[base + (int)slot];
+        return tv;
+    };
+    const float v_rl = load_v(RawLossIndex::RgbLoss);
+    const float v_r2 = load_v(RawLossIndex::RgbL2);
+
+    const float dx = r.x - g.x, dy = r.y - g.y, dz = r.z - g.z;
+    const float c_l1 = v_rl * w_l1 * (1.0f / 3.0f);
+    const float l2 = (dx * dx + dy * dy + dz * dz) * (1.0f / 3.0f);
+    const float v_l2_eff = v_rl * w_l2 + ((l2 > 0.0f && l2 < 1.0f) ? v_r2 : 0.0f);
+    const float c_l2 = v_l2_eff * (2.0f / 3.0f);
+
+    float gx = c_l1 * (dx > 0.0f ? 1.0f : (dx < 0.0f ? -1.0f : 0.0f)) + c_l2 * dx;
+    float gy = c_l1 * (dy > 0.0f ? 1.0f : (dy < 0.0f ? -1.0f : 0.0f)) + c_l2 * dy;
+    float gz = c_l1 * (dz > 0.0f ? 1.0f : (dz < 0.0f ? -1.0f : 0.0f)) + c_l2 * dz;
+
+    if (w_yl1 != 0.0f || w_yl2 != 0.0f || w_ul2 != 0.0f || w_vl2 != 0.0f) {
+        const float dY = 0.299f * dx + 0.587f * dy + 0.114f * dz;
+        const float dU = -0.14713f * dx - 0.28886f * dy + 0.436f * dz;
+        const float dV = 0.615f * dx - 0.51499f * dy - 0.10001f * dz;
+        const float gY = v_rl * (w_yl1 * (dY > 0.0f ? 1.0f : (dY < 0.0f ? -1.0f : 0.0f)) +
+                                 2.0f * w_yl2 * dY);
+        const float gU = v_rl * (2.0f * w_ul2 * dU);
+        const float gV = v_rl * (2.0f * w_vl2 * dV);
+        gx += 0.299f * gY - 0.14713f * gU + 0.615f * gV;
+        gy += 0.587f * gY - 0.28886f * gU - 0.51499f * gV;
+        gz += 0.114f * gY + 0.436f * gU - 0.10001f * gV;
+    }
+
+    if (v_render_rgb) v_render_rgb[idx] = make_float3(gx, gy, gz);
+    if (v_ref_rgb) v_ref_rgb[idx] = make_float3(-gx, -gy, -gz);
+}
+
+template <class Fn>
+static void _ppl_with_formats(PixelFormat rf, PixelFormat gtf, Fn&& go) {
+    auto with_gt = [&](auto rf_tag) {
+        if (gtf == PixelFormat::U8) go(rf_tag, std::integral_constant<int, (int)PixelFormat::U8>{});
+        else if (gtf == PixelFormat::F16) go(rf_tag, std::integral_constant<int, (int)PixelFormat::F16>{});
+        else go(rf_tag, std::integral_constant<int, (int)PixelFormat::F32>{});
+    };
+    if (rf == PixelFormat::U8) with_gt(std::integral_constant<int, (int)PixelFormat::U8>{});
+    else if (rf == PixelFormat::F16) with_gt(std::integral_constant<int, (int)PixelFormat::F16>{});
+    else with_gt(std::integral_constant<int, (int)PixelFormat::F32>{});
+}
+
 static void _compute_per_pixel_losses_forward(
     long B, long pixels_per_image,
     int W_render, int H_render,
@@ -518,32 +773,55 @@ static void _compute_per_pixel_losses_forward(
     int Hd, Wd; _hw_or_zero(ref_depth,  Hd, Wd);
     int Hn, Wn; _hw_or_zero(ref_normal, Hn, Wn);
     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
-    per_pixel_losses_forward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, WARP_SIZE*WARP_SIZE, 1)>>>(
-        B, pixels_per_image,
-        W_render, H_render,
-        Wd, Hd, Wn, Hn, Wa, Ha,
-        _i64ptr(camera_indices),
-        (const void*)std::get<0>(render_rgb), pixel_format(render_rgb),
-        (const void*)std::get<0>(ref_rgb), pixel_format(ref_rgb),
-        _fptr(render_depth),
-        _fptr(ref_depth),
-        _f3ptr(render_normal),
-        _f3ptr(depth_normal),
-        _f3ptr(ref_normal),
-        _fptr(render_Ts),
-        _f3ptr(rgb_dist),
-        _fptr(depth_dist),
-        _f3ptr(normal_dist),
-        _fptr(median_depth),
-        _f3ptr(median_normal),
-        _u8ptr(ref_alpha),
-        has_mask,
-        segment_and_ignore_mask,
-        saturation_threshold,
-        loss_weights,
-        loss_map_ptr,
-        raw_losses_ptr
-    );
+    if (_ppl_is_rgb_only(ref_depth, render_normal, depth_normal, ref_normal,
+                         rgb_dist, depth_dist, normal_dist, median_depth,
+                         median_normal, loss_weights)) {
+        _ppl_with_formats(pixel_format(render_rgb), pixel_format(ref_rgb),
+                          [&](auto rf_tag, auto gtf_tag) {
+            per_pixel_losses_forward_rgb_fast_kernel<decltype(rf_tag)::value, decltype(gtf_tag)::value>
+                <<<_LAUNCH_ARGS_2D(pixels_per_image, B, 256, 1)>>>(
+                    B, pixels_per_image, W_render, H_render, Wa, Ha,
+                    _i64ptr(camera_indices),
+                    (const void*)std::get<0>(render_rgb),
+                    (const void*)std::get<0>(ref_rgb),
+                    _u8ptr(ref_alpha), has_mask, segment_and_ignore_mask,
+                    saturation_threshold,
+                    loss_weights.m_data[(int)LossWeightIndex::RgbSupL1],
+                    loss_weights.m_data[(int)LossWeightIndex::RgbSupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::YSupL1],
+                    loss_weights.m_data[(int)LossWeightIndex::YSupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::USupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::VSupL2],
+                    loss_map_ptr, raw_losses_ptr);
+        });
+    } else {
+        per_pixel_losses_forward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, WARP_SIZE*WARP_SIZE, 1)>>>(
+            B, pixels_per_image,
+            W_render, H_render,
+            Wd, Hd, Wn, Hn, Wa, Ha,
+            _i64ptr(camera_indices),
+            (const void*)std::get<0>(render_rgb), pixel_format(render_rgb),
+            (const void*)std::get<0>(ref_rgb), pixel_format(ref_rgb),
+            _fptr(render_depth),
+            _fptr(ref_depth),
+            _f3ptr(render_normal),
+            _f3ptr(depth_normal),
+            _f3ptr(ref_normal),
+            _fptr(render_Ts),
+            _f3ptr(rgb_dist),
+            _fptr(depth_dist),
+            _f3ptr(normal_dist),
+            _fptr(median_depth),
+            _f3ptr(median_normal),
+            _u8ptr(ref_alpha),
+            has_mask,
+            segment_and_ignore_mask,
+            saturation_threshold,
+            loss_weights,
+            loss_map_ptr,
+            raw_losses_ptr
+        );
+    }
     CHECK_DEVICE_ERROR(cudaGetLastError());
 
     per_pixel_losses_reduce_forward_kernel
@@ -599,44 +877,85 @@ static void _compute_per_pixel_losses_backward(
     int Hd, Wd; _hw_or_zero(ref_depth,  Hd, Wd);
     int Hn, Wn; _hw_or_zero(ref_normal, Hn, Wn);
     int Ha, Wa; _hw_or_zero(ref_alpha,  Ha, Wa);
-    per_pixel_losses_backward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, 256, 1)>>>(
-        B, pixels_per_image,
-        W_render, H_render,
-        Wd, Hd, Wn, Hn, Wa, Ha,
-        _i64ptr(camera_indices),
-        (const void*)std::get<0>(render_rgb), pixel_format(render_rgb),
-        (const void*)std::get<0>(ref_rgb), pixel_format(ref_rgb),
-        _fptr(render_depth),
-        _fptr(ref_depth),
-        _f3ptr(render_normal),
-        _f3ptr(depth_normal),
-        _f3ptr(ref_normal),
-        _fptr(render_Ts),
-        _f3ptr(rgb_dist),
-        _fptr(depth_dist),
-        _f3ptr(normal_dist),
-        _fptr(median_depth),
-        _f3ptr(median_normal),
-        _u8ptr(ref_alpha),
-        has_mask,
-        segment_and_ignore_mask,
-        saturation_threshold,
-        loss_weights,
-        v_raw_losses,
-        _f3ptr(grads.v_render_rgb),
-        _f3ptr(grads.v_ref_rgb),
-        _fptr(grads.v_render_depth),
-        _fptr(grads.v_ref_depth),
-        _f3ptr(grads.v_render_normal),
-        _f3ptr(grads.v_depth_normal),
-        _f3ptr(grads.v_ref_normal),
-        _fptr(grads.v_render_Ts),
-        _f3ptr(grads.v_rgb_dist),
-        _fptr(grads.v_depth_dist),
-        _f3ptr(grads.v_normal_dist),
-        _fptr(grads.v_median_depth),
-        _f3ptr(grads.v_median_normal)
-    );
+    if (_ppl_is_rgb_only(ref_depth, render_normal, depth_normal, ref_normal,
+                         rgb_dist, depth_dist, normal_dist, median_depth,
+                         median_normal, loss_weights) &&
+        !_has(grads.v_ref_depth) && !_has(grads.v_ref_normal)) {
+        auto zero_grad = [](const TorchTensorView& tv) {
+            if (!_has(tv)) return;
+            const auto& sh = std::get<2>(tv);
+            size_t n = 1;
+            for (int64_t d : sh) n *= (size_t)d;
+            cudaMemsetAsync((void*)std::get<0>(tv), 0, n * sizeof(float));
+        };
+        zero_grad(grads.v_render_depth);
+        zero_grad(grads.v_render_normal);
+        zero_grad(grads.v_depth_normal);
+        zero_grad(grads.v_render_Ts);
+        zero_grad(grads.v_rgb_dist);
+        zero_grad(grads.v_depth_dist);
+        zero_grad(grads.v_normal_dist);
+        zero_grad(grads.v_median_depth);
+        zero_grad(grads.v_median_normal);
+        _ppl_with_formats(pixel_format(render_rgb), pixel_format(ref_rgb),
+                          [&](auto rf_tag, auto gtf_tag) {
+            per_pixel_losses_backward_rgb_fast_kernel<decltype(rf_tag)::value, decltype(gtf_tag)::value>
+                <<<_LAUNCH_ARGS_2D(pixels_per_image, B, 256, 1)>>>(
+                    B, pixels_per_image, W_render, H_render, Wa, Ha,
+                    _i64ptr(camera_indices),
+                    (const void*)std::get<0>(render_rgb),
+                    (const void*)std::get<0>(ref_rgb),
+                    _u8ptr(ref_alpha), has_mask, saturation_threshold,
+                    loss_weights.m_data[(int)LossWeightIndex::RgbSupL1],
+                    loss_weights.m_data[(int)LossWeightIndex::RgbSupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::YSupL1],
+                    loss_weights.m_data[(int)LossWeightIndex::YSupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::USupL2],
+                    loss_weights.m_data[(int)LossWeightIndex::VSupL2],
+                    v_raw_losses,
+                    _f3ptr(grads.v_render_rgb),
+                    _f3ptr(grads.v_ref_rgb));
+        });
+    } else {
+        per_pixel_losses_backward_kernel<<<_LAUNCH_ARGS_2D(pixels_per_image, B, 256, 1)>>>(
+            B, pixels_per_image,
+            W_render, H_render,
+            Wd, Hd, Wn, Hn, Wa, Ha,
+            _i64ptr(camera_indices),
+            (const void*)std::get<0>(render_rgb), pixel_format(render_rgb),
+            (const void*)std::get<0>(ref_rgb), pixel_format(ref_rgb),
+            _fptr(render_depth),
+            _fptr(ref_depth),
+            _f3ptr(render_normal),
+            _f3ptr(depth_normal),
+            _f3ptr(ref_normal),
+            _fptr(render_Ts),
+            _f3ptr(rgb_dist),
+            _fptr(depth_dist),
+            _f3ptr(normal_dist),
+            _fptr(median_depth),
+            _f3ptr(median_normal),
+            _u8ptr(ref_alpha),
+            has_mask,
+            segment_and_ignore_mask,
+            saturation_threshold,
+            loss_weights,
+            v_raw_losses,
+            _f3ptr(grads.v_render_rgb),
+            _f3ptr(grads.v_ref_rgb),
+            _fptr(grads.v_render_depth),
+            _fptr(grads.v_ref_depth),
+            _f3ptr(grads.v_render_normal),
+            _f3ptr(grads.v_depth_normal),
+            _f3ptr(grads.v_ref_normal),
+            _fptr(grads.v_render_Ts),
+            _f3ptr(grads.v_rgb_dist),
+            _fptr(grads.v_depth_dist),
+            _f3ptr(grads.v_normal_dist),
+            _fptr(grads.v_median_depth),
+            _f3ptr(grads.v_median_normal)
+        );
+    }
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
 
@@ -1020,6 +1339,40 @@ static void _loss_map_nms_inplace(const TorchTensorView& img,
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
 
+
+template<int C>
+__global__ void avg_pool_upsample_vec_kernel(
+    float* __restrict__ hs,
+    const float* __restrict__ ls,
+    int B, int H, int W,
+    int sH, int sW,
+    int shift,
+    float a, float b
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)B * H * W;
+    if (idx >= total) return;
+    const int xid = (int)(idx % (size_t)W);
+    const size_t row = idx / (size_t)W;
+    const int yid = (int)(row % (size_t)H);
+    const int bid = (int)(row / (size_t)H);
+    const int ly = yid >> shift, lx = xid >> shift;
+    const bool in_ls = (ly < sH && lx < sW);
+    const size_t ls_idx = ((size_t)bid * sH + ly) * sW + lx;
+    if constexpr (C == 3) {
+        float3* dst3 = reinterpret_cast<float3*>(hs) + idx;
+        float3 v = (a == 0.0f) ? make_float3(0.0f, 0.0f, 0.0f) : (*dst3) * a;
+        if (in_ls) {
+            const float3 s = reinterpret_cast<const float3*>(ls)[ls_idx];
+            v.x += b * s.x; v.y += b * s.y; v.z += b * s.z;
+        }
+        *dst3 = v;
+    } else {
+        float v = (a == 0.0f) ? 0.0f : a * hs[idx];
+        if (in_ls) v += b * ls[ls_idx];
+        hs[idx] = v;
+    }
+}
 
 __global__ void avg_pool_upsample_float_kernel(
     TensorView<float, 4> image_hs,
@@ -1446,10 +1799,10 @@ LossValues compute_multi_scale_per_pixel_losses(
         // Upsample loss map
         if (_has(loss_map_out) && loss_map_ptr) {
             if (scale > 0) {
-                avg_pool_upsample_float_kernel<<<_LAUNCH_ARGS_3D(W, H, B, 16, 16, 1)>>>(
-                    _make_view4(_fptr(loss_map_out), B, H, W, 1L),
-                    _make_view4(loss_map_ptr, B, Hs, Ws, 1L),
-                    1 << scale,
+                const size_t total = (size_t)B * H * W;
+                avg_pool_upsample_vec_kernel<1><<<(unsigned)((total + 255) / 256), 256>>>(
+                    _fptr(loss_map_out), loss_map_ptr,
+                    (int)B, (int)H, (int)W, (int)Hs, (int)Ws, scale,
                     scale == 1 ? 1.0f / num_loss_scales : 1.0f,
                     1.0f / num_loss_scales
                 );
@@ -1483,11 +1836,22 @@ LossValues compute_multi_scale_per_pixel_losses(
                 long sH = ss[1], sW = ss[2];
                 float a = (scale == 1 ? 1.0f / num_loss_scales : 1.0f);
                 float b = powf(0.25f, (float)scale) / num_loss_scales;
-                avg_pool_upsample_float_kernel<<<_LAUNCH_ARGS_3D(dW, dH, dB, 16, 16, 1)>>>(
-                    _make_view4(_fptr(grad_acc),   dB, dH, dW, (long)C),
-                    _make_view4(_fptr(grad_scale), dB, sH, sW, (long)C),
-                    1 << scale, a, b
-                );
+                const size_t total = (size_t)dB * dH * dW;
+                if (C == 3) {
+                    avg_pool_upsample_vec_kernel<3><<<(unsigned)((total + 255) / 256), 256>>>(
+                        _fptr(grad_acc), _fptr(grad_scale),
+                        (int)dB, (int)dH, (int)dW, (int)sH, (int)sW, scale, a, b);
+                } else if (C == 1) {
+                    avg_pool_upsample_vec_kernel<1><<<(unsigned)((total + 255) / 256), 256>>>(
+                        _fptr(grad_acc), _fptr(grad_scale),
+                        (int)dB, (int)dH, (int)dW, (int)sH, (int)sW, scale, a, b);
+                } else {
+                    avg_pool_upsample_float_kernel<<<_LAUNCH_ARGS_3D(dW, dH, dB, 16, 16, 1)>>>(
+                        _make_view4(_fptr(grad_acc),   dB, dH, dW, (long)C),
+                        _make_view4(_fptr(grad_scale), dB, sH, sW, (long)C),
+                        1 << scale, a, b
+                    );
+                }
                 CHECK_DEVICE_ERROR(cudaGetLastError());
             }
         };

@@ -183,67 +183,72 @@ __global__ void appearance_chain_backward_kernel(
         for (int i = 0; i < P; i++) params[i] = params_shared[i];
     }
 
+    bool any_ppisp = false;
     if (inside) {
-        const size_t pix = (size_t)bid * H * W + gid;
-        const float3 raw = make_float3(in_rgb[3 * pix], in_rgb[3 * pix + 1],
-                                       in_rgb[3 * pix + 2]);
-        const bool has_bg = appearance_has_bg(p);
-        const float T = has_bg ? in_transmittance.load1(bid, y, x) : 0.0f;
-        bool drawn = false;
-        const float3 bg = has_bg ? _app_background(p, bid, x, y, W, H, pix, drawn)
-                                 : make_float3(0.0f, 0.0f, 0.0f);
-        const float3 c_bg = has_bg ? SlangPixelWise::blend_background(raw, T, bg) : raw;
         float3 v = v_rgb.load3(bid, y, x);
+        const bool has_v = (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f);
+        const bool has_bg = appearance_has_bg(p);
+        if (has_v || has_bg || overexposure_scale != 0.0f) {
+            const size_t pix = (size_t)bid * H * W + gid;
+            const float3 raw = make_float3(in_rgb[3 * pix], in_rgb[3 * pix + 1],
+                                           in_rgb[3 * pix + 2]);
+            const float T = has_bg ? in_transmittance.load1(bid, y, x) : 0.0f;
+            bool drawn = false;
+            const float3 bg = has_bg ? _app_background(p, bid, x, y, W, H, pix, drawn)
+                                     : make_float3(0.0f, 0.0f, 0.0f);
+            const float3 c_bg = has_bg ? SlangPixelWise::blend_background(raw, T, bg) : raw;
 
-        // Every stage is linear in the incoming gradient, so a zero one -- a
-        // masked pixel, mostly -- skips the recompute.
-        if (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f) {
-            const float4 intr = PL >= 0 ? ((const float4*)p.intrins)[bid]
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const float2 px = make_float2((float)x, (float)y);
-            const float2 center = make_float2(intr.z, intr.w);
-            const float2 size = make_float2((float)W, (float)H);
-            [[maybe_unused]] const bool clamp = p.ppisp_clamp != 0;
-            float3 c_pre = c_bg;
-            if constexpr (PL >= 0)
-                if (p.ppisp == AppearancePpisp::BeforeEncode)
-                    c_pre = _app_ppisp<PL>(c_bg, px, center, size, clamp, params);
-            if constexpr (PL >= 0) {
-                if (p.ppisp == AppearancePpisp::AfterEncode) {
-                    const float3 c_enc = p.cs_enabled
-                        ? SlangPixelWise::working_to_display(
-                              c_pre, _app_matrix(p.cs_matrix), p.cs_transfer,
-                              p.cs_is_linear != 0)
-                        : c_pre;
-                    v = _app_ppisp_vjp<PL>(c_enc, px, center, size, clamp, params,
-                                           v, v_params);
+            if (has_v) {
+                any_ppisp = true;
+                const float4 intr = PL >= 0 ? ((const float4*)p.intrins)[bid]
+                                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float2 px = make_float2((float)x, (float)y);
+                const float2 center = make_float2(intr.z, intr.w);
+                const float2 size = make_float2((float)W, (float)H);
+                [[maybe_unused]] const bool clamp = p.ppisp_clamp != 0;
+                float3 c_pre = c_bg;
+                if constexpr (PL >= 0)
+                    if (p.ppisp == AppearancePpisp::BeforeEncode)
+                        c_pre = _app_ppisp<PL>(c_bg, px, center, size, clamp, params);
+                if constexpr (PL >= 0) {
+                    if (p.ppisp == AppearancePpisp::AfterEncode) {
+                        const float3 c_enc = p.cs_enabled
+                            ? SlangPixelWise::working_to_display(
+                                  c_pre, _app_matrix(p.cs_matrix), p.cs_transfer,
+                                  p.cs_is_linear != 0)
+                            : c_pre;
+                        v = _app_ppisp_vjp<PL>(c_enc, px, center, size, clamp, params,
+                                               v, v_params);
+                    }
                 }
+                if (p.cs_enabled)
+                    v = SlangPixelWise::working_to_display_bwd(
+                        c_pre, _app_matrix(p.cs_matrix), p.cs_transfer,
+                        p.cs_is_linear != 0, v);
+                if constexpr (PL >= 0)
+                    if (p.ppisp == AppearancePpisp::BeforeEncode)
+                        v = _app_ppisp_vjp<PL>(c_bg, px, center, size, clamp, params,
+                                               v, v_params);
             }
-            if (p.cs_enabled)
-                v = SlangPixelWise::working_to_display_bwd(
-                    c_pre, _app_matrix(p.cs_matrix), p.cs_transfer,
-                    p.cs_is_linear != 0, v);
-            if constexpr (PL >= 0)
-                if (p.ppisp == AppearancePpisp::BeforeEncode)
-                    v = _app_ppisp_vjp<PL>(c_bg, px, center, size, clamp, params,
-                                           v, v_params);
-        }
 
-        if (has_bg) {
-            float3 v_raw, v_bg; float v_T;
-            SlangPixelWise::blend_background_bwd(raw, T, bg, v, overexposure_scale,
-                                                 &v_raw, &v_T, &v_bg);
-            v = v_raw;
-            v_transmittance.store1(bid, y, x,
-                                   v_transmittance.load1(bid, y, x) + v_T);
-        } else if (overexposure_scale != 0.0f) {
-            v = v + SlangPixelWise::overexposure_grad(raw, overexposure_scale);
+            if (has_bg) {
+                float3 v_raw, v_bg; float v_T;
+                SlangPixelWise::blend_background_bwd(raw, T, bg, v, overexposure_scale,
+                                                     &v_raw, &v_T, &v_bg);
+                v = v_raw;
+                v_transmittance.store1(bid, y, x,
+                                       v_transmittance.load1(bid, y, x) + v_T);
+            } else if (overexposure_scale != 0.0f) {
+                v = v + SlangPixelWise::overexposure_grad(raw, overexposure_scale);
+            }
+            v_rgb.store3(bid, y, x, v);
         }
-        v_rgb.store3(bid, y, x, v);
     }
 
     if constexpr (PL >= 0) {
-        __shared__ float partial[kAppBwdBlock / WARP_SIZE];
+        if (!__syncthreads_or(any_ppisp)) return;
+        constexpr unsigned kWarps = kAppBwdBlock / WARP_SIZE;
+        __shared__ float partial[P][kWarps];
         auto block = cg::this_thread_block();
         cg::thread_block_tile<WARP_SIZE> warp = cg::tiled_partition<WARP_SIZE>(block);
         const unsigned lane = threadIdx.x % WARP_SIZE, wid = threadIdx.x / WARP_SIZE;
@@ -251,15 +256,15 @@ __global__ void appearance_chain_backward_kernel(
         for (int i = 0; i < P; i++) {
             float g = isfinite(v_params[i]) ? v_params[i] : 0.0f;
             g = cg::reduce(warp, g, cg::plus<float>());
-            if (lane == 0) partial[wid] = g;
-            __syncthreads();
-            if (wid == 0) {
-                g = lane < kAppBwdBlock / WARP_SIZE ? partial[lane] : 0.0f;
-                g = cg::reduce(warp, g, cg::plus<float>());
-                if (lane == 0 && g != 0.0f)
-                    atomicAdd(&p.v_ppisp_params[slot * P + i], g);
-            }
-            __syncthreads();
+            if (lane == 0) partial[i][wid] = g;
+        }
+        __syncthreads();
+        if (threadIdx.x < (unsigned)P) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (unsigned w = 0; w < kWarps; w++) sum += partial[threadIdx.x][w];
+            if (sum != 0.0f && isfinite(sum))
+                atomicAdd(&p.v_ppisp_params[slot * P + threadIdx.x], sum);
         }
     }
 }
