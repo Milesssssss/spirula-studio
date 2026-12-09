@@ -1669,6 +1669,15 @@ void ViewportPanel::draw_controls(bool engine, const ImVec2& avail) {
     }
     place(text_w(msg::viewport_reset_view.get()) + 2.0f * st.FramePadding.x);
     if (ui::Button(msg::viewport_reset_view)) reset_view();
+    if (engine && _mode != Mode::Hardware && _has_cameras) {
+        const float th = std::round(ImGui::GetFrameHeight() * 0.68f);
+        const float sw = std::round(th * 1.8f) + st.ItemInnerSpacing.x +
+                         text_w(msg::viewport_live.get());
+        place(sw);
+        if (ui::Checkbox(msg::viewport_live, &_auto_refresh) && _auto_refresh)
+            _dirty = true;
+        ui::help_on_hover(msg::viewport_live_help);
+    }
     // Why the image is points and not a render; over a mesh it would be wrong.
     if (!engine && !_preview.has_mesh() && !_preview_limit) {
         note(msg::viewport_dataset_preview.get());
@@ -1871,9 +1880,10 @@ void ViewportPanel::draw_options(bool engine) {
             _dirty = true;
         ui::help_on_hover(msg::viewport_scale_help);
         // "Live" is about keeping up with training; a file does not move.
+        // Own row: form_label stretches the resolution combo to the right edge.
         if (_has_cameras) {
-            ImGui::SameLine();
-            ui::Checkbox(msg::viewport_live, &_auto_refresh);
+            if (ui::Checkbox(msg::viewport_live, &_auto_refresh) && _auto_refresh)
+                _dirty = true;
             ui::help_on_hover(msg::viewport_live_help);
         }
     }
