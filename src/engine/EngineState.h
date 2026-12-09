@@ -216,6 +216,57 @@ struct ForwardCache {
 };
 
 // Training ground truth (re-copied each batch).
+// Reusable pinned host staging + non-blocking H2D copy queue for GT uploads.
+struct GtAsyncUpload {
+    backend::Stream h2d_stream = backend::kDefaultStream;
+    backend::Event* alpha_ready = nullptr;
+    backend::Event* rgb_ready = nullptr;
+    backend::Event* gt_consumed = nullptr;
+    uint8_t* pinned = nullptr;
+    size_t pinned_cap = 0;
+    bool alpha_pending = false;
+    bool rgb_pending = false;
+    bool has_consumed = false;
+    bool stage_busy = false;
+    bool stage_has_rgb = false;
+
+    GtAsyncUpload() = default;
+    ~GtAsyncUpload() { release(); }
+    GtAsyncUpload(const GtAsyncUpload&) = delete;
+    GtAsyncUpload& operator=(const GtAsyncUpload&) = delete;
+    GtAsyncUpload(GtAsyncUpload&& o) noexcept { *this = std::move(o); }
+    GtAsyncUpload& operator=(GtAsyncUpload&& o) noexcept {
+        if (this == &o) return *this;
+        release();
+        h2d_stream = o.h2d_stream; o.h2d_stream = backend::kDefaultStream;
+        alpha_ready = o.alpha_ready; o.alpha_ready = nullptr;
+        rgb_ready = o.rgb_ready; o.rgb_ready = nullptr;
+        gt_consumed = o.gt_consumed; o.gt_consumed = nullptr;
+        pinned = o.pinned; o.pinned = nullptr;
+        pinned_cap = o.pinned_cap; o.pinned_cap = 0;
+        alpha_pending = o.alpha_pending; o.alpha_pending = false;
+        rgb_pending = o.rgb_pending; o.rgb_pending = false;
+        has_consumed = o.has_consumed; o.has_consumed = false;
+        stage_busy = o.stage_busy; o.stage_busy = false;
+        stage_has_rgb = o.stage_has_rgb; o.stage_has_rgb = false;
+        return *this;
+    }
+
+    void release() {
+        if (stage_busy) {
+            backend::Event* e = stage_has_rgb ? rgb_ready : alpha_ready;
+            if (e) backend::event_synchronize(e);
+            stage_busy = stage_has_rgb = false;
+        }
+        if (pinned) { backend::host_free_pinned(pinned); pinned = nullptr; pinned_cap = 0; }
+        if (alpha_ready) { backend::event_destroy(alpha_ready); alpha_ready = nullptr; }
+        if (rgb_ready) { backend::event_destroy(rgb_ready); rgb_ready = nullptr; }
+        if (gt_consumed) { backend::event_destroy(gt_consumed); gt_consumed = nullptr; }
+        if (h2d_stream) { backend::stream_destroy(h2d_stream); h2d_stream = backend::kDefaultStream; }
+        alpha_pending = rgb_pending = has_consumed = false;
+    }
+};
+
 struct GTData {
     // [B, H, W, 3] in the form it was decoded in when that needs no colour
     // conversion, else float32 (core/PixelFormat.h); never widened in place.
@@ -225,6 +276,7 @@ struct GTData {
     DeviceTensor3D<uint8_t> alpha;
     bool has_gt   = false;
     bool has_mask = false;
+    GtAsyncUpload async_upload;
 };
 
 // Per-splat gradients. `quantize_grad` (non-FPBO, quantization_level != 0) stores

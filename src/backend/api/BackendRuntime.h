@@ -236,6 +236,11 @@ void   event_synchronize(Event* event);
 void   event_destroy(Event* event);
 float  event_elapsed_ms(Event* start, Event* end);  // requires enable_timing
 
+// --- streams (non-blocking async copy queue on CUDA; default stream on Vulkan) ---
+Stream stream_create();
+void   stream_destroy(Stream stream);
+void   stream_wait_event(Stream stream, Event* event);
+
 // --- per-dispatch timing (the step breakdown, docs/notes/step-timing.md) ---
 // While armed, each kernel dispatch, fill and copy is bracketed by device
 // timestamps and tagged with its recording thread's tag. Vulkan only.

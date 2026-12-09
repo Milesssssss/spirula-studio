@@ -274,6 +274,20 @@ inline float event_elapsed_ms(Event* start, Event* end) {
                          reinterpret_cast<cudaEvent_t>(end));
     return ms;
 }
+inline Stream stream_create() {
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaGetLastError();
+        return kDefaultStream;
+    }
+    return s;
+}
+inline void stream_destroy(Stream stream) {
+    if (stream) cudaStreamDestroy(_to_cuda(stream));
+}
+inline void stream_wait_event(Stream stream, Event* event) {
+    if (event) cudaStreamWaitEvent(_to_cuda(stream), reinterpret_cast<cudaEvent_t>(event), 0);
+}
 
 inline void dispatch_timing_arm() {}
 inline bool dispatch_timing_collect(std::vector<DispatchTime>&) { return false; }

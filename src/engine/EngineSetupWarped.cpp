@@ -116,6 +116,7 @@ void set_training_data_warped(
     TorchTensorView face_axes)
 {
     StepTimingScope timing(StepPart::Loading, StepScale::Pixels);
+    _engine_gt_sync_all();
     // Depth / normal are warped below; clear stale buffers first so a step
     // that supplies neither leaves the loss kernels seeing "no GT".
     engine().gt.depth  = DeviceTensor3D<float>();

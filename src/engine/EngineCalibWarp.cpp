@@ -190,6 +190,8 @@ static void* _warped_gt_buffer() {
 static bool _swap_in_warped_gt(bool tiles_skipped) {
     auto& cw = engine().calib_warp;
     if (!_warped_gt_applies()) return false;
+    _engine_gt_wait_rgb();
+    _engine_gt_wait_alpha();
     const int64_t C = engine().camera.num, H = engine().camera.height,
                   W = engine().camera.width;
     const TorchTensorView gt = engine().gt.rgb;

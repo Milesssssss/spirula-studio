@@ -325,6 +325,7 @@ void _engine_background_chain_params(AppearanceChainParams& p) {
     const auto& mask = engine().gt.alpha;
     if (draw && !bg.view_active && engine().gt.has_mask && mask.data_ptr() != nullptr &&
         mask.size<0>() == C_batch) {
+        _engine_gt_wait_alpha();
         p.bg_mask = mask.data_ptr();
         p.bg_mask_h = (int)mask.size<1>();
         p.bg_mask_w = (int)mask.size<2>();

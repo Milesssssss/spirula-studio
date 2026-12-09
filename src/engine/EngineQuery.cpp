@@ -211,6 +211,7 @@ std::tuple<int64_t, int64_t, int64_t, int64_t> engine_get_render_rgb_shape() {
 
 // The host buffer is float; an 8-bit GT is widened here, as the loss reads it.
 void engine_copy_gt_rgb_to_host(TorchTensorView out) {
+    _engine_gt_wait_rgb();
     const TorchTensorView& t = engine().gt.rgb;
     if (std::get<0>(t) == 0 || std::get<0>(out) == 0) return;
     size_t n = 1;
@@ -236,6 +237,7 @@ void engine_copy_gt_rgb_to_host(TorchTensorView out) {
 }
 
 void engine_copy_gt_alpha_to_host(TorchTensorView out) {
+    _engine_gt_wait_alpha();
     auto& t = engine().gt.alpha;
     if (t.data_ptr() == nullptr || std::get<0>(out) == 0) return;
     backend::memcpy_sync((void*)std::get<0>(out), t.data_ptr(),

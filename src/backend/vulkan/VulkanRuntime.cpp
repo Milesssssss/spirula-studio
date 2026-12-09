@@ -1064,6 +1064,10 @@ float event_elapsed_ms(Event* start, Event* end) {
     return (float)(dt_ns / 1.0e6);
 }
 
+Stream stream_create() { return kDefaultStream; }
+void stream_destroy(Stream) {}
+void stream_wait_event(Stream, Event*) {}
+
 // --- shutdown (installed as the Context hook; see VulkanInternal.h) --------
 
 namespace vk {

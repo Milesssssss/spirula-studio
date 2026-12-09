@@ -4,7 +4,10 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#include "core/HostMemory.h"
 
+#include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 
@@ -127,6 +130,131 @@ void set_camera_params(
 }
 
 
+void _engine_gt_wait_alpha() {
+    auto& u = engine().gt.async_upload;
+    if (!u.alpha_pending) return;
+    backend::stream_wait_event(backend::kDefaultStream, u.alpha_ready);
+    u.alpha_pending = false;
+}
+
+void _engine_gt_wait_rgb() {
+    auto& u = engine().gt.async_upload;
+    if (!u.rgb_pending) return;
+    backend::stream_wait_event(backend::kDefaultStream, u.rgb_ready);
+    u.rgb_pending = false;
+}
+
+void _engine_gt_mark_consumed() {
+    auto& u = engine().gt.async_upload;
+    if (!u.h2d_stream || !u.gt_consumed) return;
+    backend::event_record(u.gt_consumed, backend::kDefaultStream);
+    u.has_consumed = true;
+}
+
+void _engine_gt_sync_all() {
+    auto& u = engine().gt.async_upload;
+    if (u.alpha_pending) _engine_gt_wait_alpha();
+    if (u.rgb_pending) _engine_gt_wait_rgb();
+    if (u.stage_busy) {
+        backend::Event* e = u.stage_has_rgb ? u.rgb_ready : u.alpha_ready;
+        if (e) backend::event_synchronize(e);
+        u.stage_busy = u.stage_has_rgb = false;
+    }
+}
+
+#ifndef SS_BACKEND_VULKAN
+static size_t _tv_numel(const TorchTensorView& tv) {
+    if (std::get<0>(tv) == 0) return 0;
+    size_t n = 1;
+    for (int64_t d : std::get<2>(tv)) n *= (size_t)d;
+    return n;
+}
+
+static void _parallel_memcpy(void* dst, const void* src, size_t n) {
+    if (n == 0) return;
+    constexpr size_t kChunk = size_t(1) << 20;
+    if (n < 2 * kChunk) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    const int64_t chunks = (int64_t)((n + kChunk - 1) / kChunk);
+#pragma omp parallel for schedule(static) num_threads(8)
+    for (int64_t c = 0; c < chunks; ++c) {
+        const size_t off = (size_t)c * kChunk;
+        const size_t len = std::min(kChunk, n - off);
+        std::memcpy((uint8_t*)dst + off, (const uint8_t*)src + off, len);
+    }
+}
+#endif
+
+// Stage host uint8 GT RGB and/or mask through a persistent pinned buffer on a
+// non-blocking copy stream so DMA overlaps with prior backward and next forward.
+static bool _try_upload_gt_async(
+    const TorchTensorView& gt_rgb,
+    const TorchTensorView& gt_alpha,
+    bool rgb_u8_host,
+    bool alpha_u8_host
+) {
+#ifdef SS_BACKEND_VULKAN
+    (void)gt_rgb; (void)gt_alpha; (void)rgb_u8_host; (void)alpha_u8_host;
+    return false;
+#else
+    if (!rgb_u8_host && !alpha_u8_host) return false;
+    const size_t alpha_n = alpha_u8_host ? _tv_numel(gt_alpha) : 0;
+    const size_t rgb_n = rgb_u8_host ? _tv_numel(gt_rgb) : 0;
+    const size_t alpha_aligned = (alpha_n + 63) & ~size_t(63);
+    const size_t need = alpha_aligned + rgb_n;
+    if (need == 0 || need > (size_t(256) << 20)) return false;
+
+    auto& u = engine().gt.async_upload;
+    if (u.stage_busy) {
+        backend::Event* e = u.stage_has_rgb ? u.rgb_ready : u.alpha_ready;
+        if (e) backend::event_synchronize(e);
+        u.stage_busy = u.stage_has_rgb = false;
+    }
+    if (u.pinned_cap < need) {
+        const uint64_t avail = spirula::availableRamBytes();
+        if (avail && avail < (uint64_t)need + (uint64_t(512) << 20)) return false;
+        void* p = backend::host_malloc_pinned(need);
+        if (!p) return false;
+        if (u.pinned) backend::host_free_pinned(u.pinned);
+        u.pinned = (uint8_t*)p;
+        u.pinned_cap = need;
+    }
+    if (!u.h2d_stream) {
+        u.h2d_stream = backend::stream_create();
+        if (!u.h2d_stream) return false;
+        u.alpha_ready = backend::event_create(false);
+        u.rgb_ready = backend::event_create(false);
+        u.gt_consumed = backend::event_create(false);
+    }
+
+    if (alpha_n > 0) _parallel_memcpy(u.pinned, (const void*)std::get<0>(gt_alpha), alpha_n);
+    if (rgb_n > 0) _parallel_memcpy(u.pinned + alpha_aligned, (const void*)std::get<0>(gt_rgb), rgb_n);
+
+    if (u.has_consumed) backend::stream_wait_event(u.h2d_stream, u.gt_consumed);
+    if (alpha_n > 0) {
+        const auto& s = std::get<2>(gt_alpha);
+        uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtAlpha, alpha_n);
+        backend::memcpy_async(dst, u.pinned, alpha_n, backend::MemcpyKind::HostToDevice, u.h2d_stream);
+        backend::event_record(u.alpha_ready, u.h2d_stream);
+        u.alpha_pending = true;
+        engine().gt.alpha = DeviceTensor3D<uint8_t>(TorchTensorView((uint64_t)dst, 1, {s[0], s[1], s[2], 1}));
+    }
+    if (rgb_n > 0) {
+        uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, rgb_n);
+        backend::memcpy_async(dst, u.pinned + alpha_aligned, rgb_n,
+                              backend::MemcpyKind::HostToDevice, u.h2d_stream);
+        backend::event_record(u.rgb_ready, u.h2d_stream);
+        u.rgb_pending = true;
+        engine().gt.rgb = TorchTensorView((uint64_t)dst, 1, std::get<2>(gt_rgb));
+    }
+    u.stage_busy = true;
+    u.stage_has_rgb = (rgb_n > 0);
+    return true;
+#endif
+}
+
 // An 8-bit image the loss can read as it is stays 8-bit on the device, a
 // quarter of the float copy. A device source is copied too: the data
 // manager may reuse its buffer for the next batch while this one trains.
@@ -150,11 +278,23 @@ void set_training_data(
     bool input_depth_is_ray_depth
 ) {
     StepTimingScope timing(StepPart::Loading, StepScale::Pixels);
-    engine().gt.rgb    = _upload_gt_rgb(gt_rgb);
+    const bool rgb_u8_host = std::get<0>(gt_rgb) != 0 && std::get<1>(gt_rgb) == 1 &&
+                             !engine().color_space.image_enabled &&
+                             !_is_device_ptr((const void*)std::get<0>(gt_rgb));
+    const bool alpha_u8_host = std::get<0>(gt_alpha) != 0 && std::get<1>(gt_alpha) == 1 &&
+                               !_is_device_ptr((const void*)std::get<0>(gt_alpha));
+    const bool async_ok = _try_upload_gt_async(gt_rgb, gt_alpha, rgb_u8_host, alpha_u8_host);
+    if (!async_ok || !rgb_u8_host) {
+        _engine_gt_wait_rgb();
+        engine().gt.rgb = _upload_gt_rgb(gt_rgb);
+    }
     engine().gt.depth  = _hv_to_dt3d_gt<float>(gt_depth,   PoolSlot::GtDepth,  "depth");
     engine().gt.normal = _hv_to_dt3d_gt<float3>(gt_normal, PoolSlot::GtNormal, "normal");
     // gt_alpha: uint8 mask (0=ignore, 1=keep, 2=segment). Drives has_mask.
-    engine().gt.alpha  = _hv_to_dt3d<uint8_t>(PoolSlot::GtAlpha, gt_alpha);
+    if (!async_ok || !alpha_u8_host) {
+        _engine_gt_wait_alpha();
+        engine().gt.alpha = _hv_to_dt3d<uint8_t>(PoolSlot::GtAlpha, gt_alpha);
+    }
     engine().gt.has_gt    = (std::get<0>(gt_rgb) != 0);
     engine().gt.has_mask  = (std::get<0>(gt_alpha) != 0);
 
@@ -177,5 +317,6 @@ void set_training_data(
     // Apply image-side color space conversion (linear / wide-gamut -> sRGB)
     // in place on the freshly uploaded GT. No-op when no image color space
     // was configured.
+    if (engine().color_space.image_enabled) _engine_gt_wait_rgb();
     _engine_color_space_apply_to_gt();
 }

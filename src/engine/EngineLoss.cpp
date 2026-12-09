@@ -695,6 +695,8 @@ static std::map<std::string, float> _engine_loss(
         pixel_grads.v_normal_dist = _pool_tv(PoolSlot::EngVNormalDist, C, H, W, 3);
 
     // --- Compute per-pixel losses + SSIM, get gradients ---
+    _engine_gt_wait_rgb();
+    _engine_gt_wait_alpha();
     LossValues lv = compute_multi_scale_per_pixel_losses(
         num_loss_scales,
         render_rgb,
@@ -744,6 +746,7 @@ static std::map<std::string, float> _engine_loss(
             compute_loss_map && _tv_valid(loss_map_buf) && _tv_valid(score_fit);
 
     if (map_only) {
+        _engine_gt_mark_consumed();
         backend::memcpy_sync((void*)std::get<0>(map_out),
                              (void*)std::get<0>(loss_map_buf),
                              (size_t)(C * H * W) * sizeof(float),
@@ -752,6 +755,7 @@ static std::map<std::string, float> _engine_loss(
     }
 
     _engine_calib_warp_after_loss(pixel_grads.v_render_rgb);
+    _engine_gt_mark_consumed();
 
     // --- Color-shift regularizer (combined bilagrid + PPISP) ---
     // Inject the design-(1) gradient on v_render_rgb BEFORE either bilagrid /

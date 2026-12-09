@@ -242,6 +242,8 @@ size_t engine_score_extra_bytes(int64_t pixels, bool mask, const EngineScoreConf
 }
 
 std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
+    _engine_gt_wait_rgb();
+    _engine_gt_wait_alpha();
     auto& e = engine();
     const int64_t B = e.camera.num, H = e.camera.height, W = e.camera.width;
     const TorchTensorView render = _engine_image_view(std::get<0>(e.fwd.renders), e.fwd.rgb_fmt);
@@ -347,5 +349,6 @@ std::vector<EngineScoredView> engine_score_views(const EngineScoreConfig& cfg) {
             }
         }
     }
+    _engine_gt_mark_consumed();
     return views;
 }

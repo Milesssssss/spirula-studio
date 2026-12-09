@@ -1451,6 +1451,7 @@ void engine_viewer_capture_thumbnails(TorchTensorView cam_indices_tv) {
     // Re-check after acquiring the lock (init may have run; pending may have
     // hit zero on another iter even before init).
     if (!v.initialized || v.pending_thumb <= 0) return;
+    _engine_gt_wait_rgb();
 
     const auto& gt_shape = std::get<2>(gt_rgb);
     int64_t B_post = gt_shape[0];

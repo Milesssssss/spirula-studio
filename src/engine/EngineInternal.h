@@ -258,6 +258,12 @@ TorchTensorView _engine_image_view(const DeviceTensor3D<float3>& t, PixelFormat 
 // working-space gradient before raster bwd. No-op when none is configured.
 void _engine_color_space_forward();
 void _engine_color_space_backward_hook(TorchTensorView v_render_rgb);
+// GT async H2D synchronization hooks (EngineSetup.cpp).
+void _engine_gt_wait_alpha();
+void _engine_gt_wait_rgb();
+void _engine_gt_mark_consumed();
+void _engine_gt_sync_all();
+
 // Apply image-side conversion in-place on engine().gt.rgb. Called from
 // set_training_data after the H->D upload.
 void _engine_color_space_apply_to_gt();
