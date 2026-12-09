@@ -29,11 +29,10 @@ struct ShColorTrust {
 };
 
 [ForceInline]
-ShColorTrust _sh_color_trust(float* features_dc, float* opacities,
-                             float eps_tr, uint idx, uint stride) {
+ShColorTrust _sh_color_trust_splat(float* features_dc, float* opacities,
+                                   float eps_tr, uint splat, uint ch) {
     ShColorTrust r;
-    uint splat = idx / stride;
-    float c_dc = kOptSh0 * features_dc[3 * splat + (idx % 3)] + 0.5f;
+    float c_dc = kOptSh0 * features_dc[3 * splat + ch] + 0.5f;
     r.scale = 1.0f / linear_rgb_to_srgb_grad(c_dc);
     float c_cl = max(c_dc, (1.0f / 255.0f) * (1.0f / 255.0f));
     float opac = max(1.0f / (1.0f + exp(-opacities[splat])), 1e-12f);
@@ -81,18 +80,22 @@ struct FusedAdamParams {  // 96 bytes: pushed directly
 void fused_adam_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                     uniform FusedAdamParams p) {
     uint idx = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
-    if (idx >= p.numel) return;
-    float step = float(p.has_steps == 0 ? p.scalar_step
-                                         : p.steps[idx / p.stride]);
-    float ibc1 = 1.0f / (1.0f - pow(kBeta1, step));
-    float ibc2 = 1.0f / (1.0f - pow(kBeta2, step));
+    bool inside = idx < p.numel;
+    uint safe_idx = inside ? idx : (p.numel - 1u);
+    uint splat = (p.has_steps != 0 || p.sb_first != kSbNoLobes)
+                     ? (safe_idx / p.stride)
+                     : 0u;
+    int step_i = p.has_steps == 0 ? p.scalar_step : p.steps[splat];
+    float ibc1, ibc2;
+    oq_wave_bias_correction(step_i, kBeta1, kBeta2, ibc1, ibc2);
+    if (!inside) return;
 
     float x = p.param[idx];
     float v = p.grad[idx];
     if (!_finitef(v)) v = 0.0f;
     v *= p.grad_scale;
-    uint c = idx % p.stride;
-    bool lobe = c >= p.sb_first;
+    bool lobe = (p.sb_first != kSbNoLobes) &&
+                ((safe_idx - splat * p.stride) >= p.sb_first);
     if (!lobe)
         v += p.decay *
              (max(x - p.decay_offset, 0.0f) + min(x + p.decay_offset, 0.0f));
@@ -185,26 +188,29 @@ void _adam_q_impl<let BITS : int>(uint3 wg, uint tid, QAdamParams p) {
     uint idx = blk * 256 + tid;
     bool inside = blk_ok && idx < p.numel;
 
-    float step = float(p.has_steps == 0
-                           ? p.scalar_step
-                           : p.steps[min(idx, p.numel - 1) / p.stride]);
-    float ibc1 = 1.0f / (1.0f - pow(kBeta1, step));
-    float ibc2 = 1.0f / (1.0f - pow(kBeta2, step));
+    uint safe_idx = inside ? idx : (p.numel - 1u);
+    uint splat = (p.has_steps != 0 || p.sb_first != kSbNoLobes ||
+                  kColorTrust != 0)
+                     ? (safe_idx / p.stride)
+                     : 0u;
+    int step_i = p.has_steps == 0 ? p.scalar_step : p.steps[splat];
+    float ibc1, ibc2;
+    oq_wave_bias_correction(step_i, kBeta1, kBeta2, ibc1, ibc2);
 
     float x = inside ? p.param[idx] : 0.0f;
     float v = inside ? p.grad[idx] : 0.0f;
     if (!_finitef(v)) v = 0.0f;
     v *= p.grad_scale;
-    uint c = min(idx, p.numel - 1) % p.stride;
-    bool lobe = c >= p.sb_first;
+    bool lobe = (p.sb_first != kSbNoLobes) &&
+                ((safe_idx - splat * p.stride) >= p.sb_first);
     if (!lobe)
         v += p.decay *
              (max(x - p.decay_offset, 0.0f) + min(x + p.decay_offset, 0.0f));
 
     ShColorTrust trust = { 1.0f, 0.0f };
     if (kColorTrust != 0 && inside && !lobe) {
-        trust = _sh_color_trust(p.ct_features_dc, p.ct_opacities,
-                                p.ct_eps_tr, idx, p.stride);
+        trust = _sh_color_trust_splat(p.ct_features_dc, p.ct_opacities,
+                                      p.ct_eps_tr, splat, idx % 3u);
         v *= trust.scale;
     }
 
@@ -304,11 +310,14 @@ void _adam_qq_impl<let OPTIM_BITS : int, let VALUE_BITS : int>(
     uint idx = blk * 256 + tid;
     bool inside = blk_ok && idx < p.numel;
 
-    float step = float(p.has_steps == 0
-                           ? p.scalar_step
-                           : p.steps[min(idx, p.numel - 1) / stride]);
-    float ibc1 = 1.0f / (1.0f - pow(kBeta1, step));
-    float ibc2 = 1.0f / (1.0f - pow(kBeta2, step));
+    uint safe_idx = inside ? idx : (p.numel - 1u);
+    uint splat = (p.has_steps != 0 || p.grad_quant != 0 ||
+                  p.sb_first != kSbNoLobes || kColorTrust != 0)
+                     ? (safe_idx / stride)
+                     : 0u;
+    int step_i = p.has_steps == 0 ? p.scalar_step : p.steps[splat];
+    float ibc1, ibc2;
+    oq_wave_bias_correction(step_i, kBeta1, kBeta2, ibc1, ibc2);
 
     float2 value_mm_old = inside ? p.value_bounds[blk] : float2(0.0f);
     float x = inside ? qtensor_decode_v<VALUE_BITS>(p.value_packed, idx,
@@ -317,24 +326,23 @@ void _adam_qq_impl<let OPTIM_BITS : int, let VALUE_BITS : int>(
 
     float v;
     if (p.grad_quant != 0) {
-        float2 gmm =
-            inside ? p.grad_q_bounds[(idx / stride) / 256] : float2(0.0f);
+        float2 gmm = inside ? p.grad_q_bounds[splat >> 8] : float2(0.0f);
         v = inside ? gradq8_decode1(p.grad_q_packed, idx, gmm) : 0.0f;
     } else {
         v = inside ? p.grad[idx] : 0.0f;
     }
     if (!_finitef(v)) v = 0.0f;
     v *= p.grad_scale;
-    uint c = min(idx, p.numel - 1) % stride;
-    bool lobe = c >= p.sb_first;
+    bool lobe = (p.sb_first != kSbNoLobes) &&
+                ((safe_idx - splat * stride) >= p.sb_first);
     if (!lobe)
         v += p.decay *
              (max(x - p.decay_offset, 0.0f) + min(x + p.decay_offset, 0.0f));
 
     ShColorTrust trust = { 1.0f, 0.0f };
     if (kColorTrust != 0 && inside && !lobe) {
-        trust = _sh_color_trust(p.ct_features_dc, p.ct_opacities,
-                                p.ct_eps_tr, idx, stride);
+        trust = _sh_color_trust_splat(p.ct_features_dc, p.ct_opacities,
+                                      p.ct_eps_tr, splat, idx % 3u);
         v *= trust.scale;
     }
 
@@ -355,15 +363,14 @@ void _adam_qq_impl<let OPTIM_BITS : int, let VALUE_BITS : int>(
     if (kColorTrust != 0 && !lobe) delta = _sh_trust_clamp(trust, delta);
     x += delta;
 
-    float2 value_mm =
-        oq_block_reduce_mm2(inside ? float2(x, x) : float2(1e30f, -1e30f),
-                            tid);
-
     float2 us = qadam_g1g2_to_us(g1, g2);
-    float4 optim_mm_new = oq_block_reduce_mm4(
+    float4 optim_mm_new;
+    float2 value_mm;
+    oq_block_reduce_mm4_mm2(
         inside ? float4(us.x, us.x, us.y, us.y)
                : float4(1e30f, -1e30f, 1e30f, -1e30f),
-        tid);
+        inside ? float2(x, x) : float2(1e30f, -1e30f),
+        tid, optim_mm_new, value_mm);
 
     uint value_code = qtensor_quantize_v<VALUE_BITS>(x, value_mm);
     uint2 state_code = qadam_quantize_us<OPTIM_BITS>(us.x, us.y, optim_mm_new);

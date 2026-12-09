@@ -47,6 +47,7 @@ uint _oq_code(float x, float qmax) {
 
 [ForceInline]
 float _oq_log1p(float x) {
+    if (x >= 0.5f) return log(1.0f + x);
     float u = 1.0f + x;
     if (u == 1.0f) return x;
     if (!_oq_finite(u)) return u;   // log1pf(+inf) = +inf, not inf*(inf/inf)
@@ -55,6 +56,7 @@ float _oq_log1p(float x) {
 
 [ForceInline]
 float _oq_expm1(float x) {
+    if (abs(x) >= 0.5f) return exp(x) - 1.0f;
     float u = exp(x);
     if (u == 1.0f) return x;
     if (u == 0.0f) return -1.0f;    // expm1f(-inf) = -1
@@ -69,22 +71,56 @@ float _oq_expm1(float x) {
 float _oq_round(float x) { return floor(x + 0.5f); }
 
 // Scratch shared by the word-assembly stores and the block reductions.
-// Every helper both begins and ends its groupshared use with a barrier, so
-// they are safely callable in sequence within one kernel.
+// _oq_red4/_oq_red2 and _oq_red5 stay disjoint so batched calls need 1 barrier.
 groupshared uint _oq_pack[256];
 groupshared float4 _oq_red4[64];  // one partial per subgroup of >= 4 lanes
+groupshared float2 _oq_red2[64];
+groupshared float4 _oq_red5[5 * 64];
+
+// Wave-uniform Adam bias-correction factors: avoids 32x redundant pow() + div
+// when all lanes in a subgroup share the same step. Call with all lanes active.
+[ForceInline]
+void oq_wave_bias_correction(int step_i, float beta1, float beta2,
+                             out float ibc1, out float ibc2) {
+    int s0 = WaveReadLaneAt(step_i, 0u);
+    if (!WaveActiveAnyTrue(step_i != s0)) {
+        float b1 = 0.0f, b2 = 0.0f;
+        if (WaveIsFirstLane()) {
+            float sf = float(s0);
+            b1 = 1.0f / (1.0f - pow(beta1, sf));
+            b2 = 1.0f / (1.0f - pow(beta2, sf));
+        }
+        ibc1 = WaveReadLaneAt(b1, 0u);
+        ibc2 = WaveReadLaneAt(b2, 0u);
+    } else {
+        float sf = float(step_i);
+        ibc1 = 1.0f / (1.0f - pow(beta1, sf));
+        ibc2 = 1.0f / (1.0f - pow(beta2, sf));
+    }
+}
+
+[ForceInline]
+float4 _oq_wave_mm4(float4 v) {
+    const float inf = asfloat(0x7f800000u);
+    v = float4(_oq_finite(v.x) ? v.x : inf, _oq_finite(v.y) ? v.y : -inf,
+               _oq_finite(v.z) ? v.z : inf, _oq_finite(v.w) ? v.w : -inf);
+    return float4(WaveActiveMin(v.x), WaveActiveMax(v.y), WaveActiveMin(v.z),
+                  WaveActiveMax(v.w));
+}
+
+[ForceInline]
+float2 _oq_wave_mm2(float2 v) {
+    const float inf = asfloat(0x7f800000u);
+    v = float2(_oq_finite(v.x) ? v.x : inf, _oq_finite(v.y) ? v.y : -inf);
+    return float2(WaveActiveMin(v.x), WaveActiveMax(v.y));
+}
 
 // Block-wide (min, max, min, max) over the 256 threads, broadcast to all. Two
 // barriers, not a tree's nine (fpbo holds one workgroup per SM); subgroups are
 // contiguous tids, as rasterize_bwd assumes. Sentinels (+-1e30) keep a thread out.
 [ForceInline]
 float4 oq_block_reduce_mm4(float4 v, uint tid) {
-    // Non-finite inputs drop out, as _oq_min / _oq_max drop them.
-    const float inf = asfloat(0x7f800000u);
-    v = float4(_oq_finite(v.x) ? v.x : inf, _oq_finite(v.y) ? v.y : -inf,
-               _oq_finite(v.z) ? v.z : inf, _oq_finite(v.w) ? v.w : -inf);
-    v = float4(WaveActiveMin(v.x), WaveActiveMax(v.y), WaveActiveMin(v.z),
-               WaveActiveMax(v.w));
+    v = _oq_wave_mm4(v);
     const uint wsize = WaveGetLaneCount();
     GroupMemoryBarrierWithGroupSync();
     if (WaveIsFirstLane()) _oq_red4[tid / wsize] = v;
@@ -102,6 +138,107 @@ float4 oq_block_reduce_mm4(float4 v, uint tid) {
 float2 oq_block_reduce_mm2(float2 v, uint tid) {
     float4 r = oq_block_reduce_mm4(float4(v.x, v.y, 1e30f, -1e30f), tid);
     return float2(r.x, r.y);
+}
+
+// Joint float4 + float2 block reduce behind one barrier (caller must not have
+// touched _oq_red4/_oq_red2 earlier in the same kernel).
+[ForceInline]
+void oq_block_reduce_mm4_mm2(float4 v4, float2 v2, uint tid,
+                             out float4 r4, out float2 r2) {
+    v4 = _oq_wave_mm4(v4);
+    v2 = _oq_wave_mm2(v2);
+    const uint wsize = WaveGetLaneCount();
+    const uint nwaves = 256u / wsize;
+    if (WaveIsFirstLane()) {
+        uint w = tid / wsize;
+        _oq_red4[w] = v4;
+        _oq_red2[w] = v2;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    r4 = _oq_red4[0];
+    r2 = _oq_red2[0];
+    for (uint i = 1; i < nwaves; i++) {
+        float4 b4 = _oq_red4[i];
+        float2 b2 = _oq_red2[i];
+        r4 = float4(min(r4.x, b4.x), max(r4.y, b4.y),
+                    min(r4.z, b4.z), max(r4.w, b4.w));
+        r2 = float2(min(r2.x, b2.x), max(r2.y, b2.y));
+    }
+}
+
+// Five float4 (min, max, min, max) reductions behind one barrier (_oq_red5).
+[ForceInline]
+void oq_block_reduce_5x_mm4(inout float4 a, inout float4 b, inout float4 c,
+                            inout float4 d, inout float4 e, uint tid) {
+    a = _oq_wave_mm4(a);
+    b = _oq_wave_mm4(b);
+    c = _oq_wave_mm4(c);
+    d = _oq_wave_mm4(d);
+    e = _oq_wave_mm4(e);
+    const uint wsize = WaveGetLaneCount();
+    const uint nwaves = 256u / wsize;
+    if (WaveIsFirstLane()) {
+        uint w = tid / wsize;
+        _oq_red5[0 * 64 + w] = a;
+        _oq_red5[1 * 64 + w] = b;
+        _oq_red5[2 * 64 + w] = c;
+        _oq_red5[3 * 64 + w] = d;
+        _oq_red5[4 * 64 + w] = e;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    a = _oq_red5[0 * 64];
+    b = _oq_red5[1 * 64];
+    c = _oq_red5[2 * 64];
+    d = _oq_red5[3 * 64];
+    e = _oq_red5[4 * 64];
+    for (uint i = 1; i < nwaves; i++) {
+        float4 x;
+        x = _oq_red5[0 * 64 + i];
+        a = float4(min(a.x, x.x), max(a.y, x.y), min(a.z, x.z), max(a.w, x.w));
+        x = _oq_red5[1 * 64 + i];
+        b = float4(min(b.x, x.x), max(b.y, x.y), min(b.z, x.z), max(b.w, x.w));
+        x = _oq_red5[2 * 64 + i];
+        c = float4(min(c.x, x.x), max(c.y, x.y), min(c.z, x.z), max(c.w, x.w));
+        x = _oq_red5[3 * 64 + i];
+        d = float4(min(d.x, x.x), max(d.y, x.y), min(d.z, x.z), max(d.w, x.w));
+        x = _oq_red5[4 * 64 + i];
+        e = float4(min(e.x, x.x), max(e.y, x.y), min(e.z, x.z), max(e.w, x.w));
+    }
+}
+
+// Five float2 (min, max) reductions behind one barrier (_oq_red5).
+[ForceInline]
+void oq_block_reduce_5x_mm2(inout float2 a, inout float2 b, inout float2 c,
+                            inout float2 d, inout float2 e, uint tid) {
+    float4 ab = _oq_wave_mm4(float4(a.x, a.y, b.x, b.y));
+    float4 cd = _oq_wave_mm4(float4(c.x, c.y, d.x, d.y));
+    float2 ee = _oq_wave_mm2(e);
+    const uint wsize = WaveGetLaneCount();
+    const uint nwaves = 256u / wsize;
+    if (WaveIsFirstLane()) {
+        uint w = tid / wsize;
+        _oq_red5[0 * 64 + w] = ab;
+        _oq_red5[1 * 64 + w] = cd;
+        _oq_red5[2 * 64 + w] = float4(ee.x, ee.y, 0.0f, 0.0f);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    ab = _oq_red5[0 * 64];
+    cd = _oq_red5[1 * 64];
+    ee = _oq_red5[2 * 64].xy;
+    for (uint i = 1; i < nwaves; i++) {
+        float4 x;
+        x = _oq_red5[0 * 64 + i];
+        ab = float4(min(ab.x, x.x), max(ab.y, x.y), min(ab.z, x.z), max(ab.w, x.w));
+        x = _oq_red5[1 * 64 + i];
+        cd = float4(min(cd.x, x.x), max(cd.y, x.y), min(cd.z, x.z), max(cd.w, x.w));
+        float2 y = _oq_red5[2 * 64 + i].xy;
+        ee = float2(min(ee.x, y.x), max(ee.y, y.y));
+    }
+    a = ab.xy;
+    b = ab.zw;
+    c = cd.xy;
+    d = cd.zw;
+    e = ee;
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +325,15 @@ float2 qadam_g1g2_to_us(float g1, float g2) {
 }
 
 [ForceInline]
+uint2 qadam_quantize_us_scaled<let BITS : int>(float u_val, float log_s_val,
+                                               float u_min, float u_scale,
+                                               float s_min, float s_scale) {
+    float qmax = qadam_qmax<BITS>();
+    return uint2(_oq_code(_oq_round((u_val - u_min) * u_scale), qmax),
+                 _oq_code(_oq_round((log_s_val - s_min) * s_scale), qmax));
+}
+
+[ForceInline]
 uint2 qadam_quantize_us<let BITS : int>(float u_val, float log_s_val,
                                         float4 mm) {
     float qmax = qadam_qmax<BITS>();
@@ -198,29 +344,45 @@ uint2 qadam_quantize_us<let BITS : int>(float u_val, float log_s_val,
                           qmax));
 }
 
-// Cooperative packed store of one cell's (u_q, s_q). Call from ALL 256
-// threads (barriers inside); `inside` gates the actual memory writes.
+// Cooperative packed store of one cell's (u_q, s_q). Uses wave shuffles with
+// zero barriers when subgroup width covers a word; falls back to groupshared.
 [ForceInline]
 void qadam_store<let BITS : int>(uint* packed, uint idx, uint tid,
                                  bool inside, uint2 q) {
     if (BITS == 16) {
         if (inside) packed[idx] = q.x | (q.y << 16);
     } else if (BITS == 8) {
-        GroupMemoryBarrierWithGroupSync();
-        _oq_pack[tid] = inside ? (q.x | (q.y << 8)) : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        if ((tid & 1u) == 0u && inside)
-            packed[idx >> 1] = _oq_pack[tid] | (_oq_pack[tid + 1] << 16);
-        GroupMemoryBarrierWithGroupSync();
+        uint cell = inside ? (q.x | (q.y << 8)) : 0u;
+        if (WaveGetLaneCount() >= 2u) {
+            uint base = WaveGetLaneIndex() & ~1u;
+            uint w = cell | (WaveReadLaneAt(cell, base + 1u) << 16);
+            if ((tid & 1u) == 0u && inside) packed[idx >> 1] = w;
+        } else {
+            GroupMemoryBarrierWithGroupSync();
+            _oq_pack[tid] = cell;
+            GroupMemoryBarrierWithGroupSync();
+            if ((tid & 1u) == 0u && inside)
+                packed[idx >> 1] = _oq_pack[tid] | (_oq_pack[tid + 1] << 16);
+            GroupMemoryBarrierWithGroupSync();
+        }
     } else {  // BITS == 4
-        GroupMemoryBarrierWithGroupSync();
-        _oq_pack[tid] = inside ? ((q.x & 0xfu) | ((q.y & 0xfu) << 4)) : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        if ((tid & 3u) == 0u && inside)
-            packed[idx >> 2] = _oq_pack[tid] | (_oq_pack[tid + 1] << 8) |
-                               (_oq_pack[tid + 2] << 16) |
-                               (_oq_pack[tid + 3] << 24);
-        GroupMemoryBarrierWithGroupSync();
+        uint cell = inside ? ((q.x & 0xfu) | ((q.y & 0xfu) << 4)) : 0u;
+        if (WaveGetLaneCount() >= 4u) {
+            uint base = WaveGetLaneIndex() & ~3u;
+            uint w = cell | (WaveReadLaneAt(cell, base + 1u) << 8) |
+                     (WaveReadLaneAt(cell, base + 2u) << 16) |
+                     (WaveReadLaneAt(cell, base + 3u) << 24);
+            if ((tid & 3u) == 0u && inside) packed[idx >> 2] = w;
+        } else {
+            GroupMemoryBarrierWithGroupSync();
+            _oq_pack[tid] = cell;
+            GroupMemoryBarrierWithGroupSync();
+            if ((tid & 3u) == 0u && inside)
+                packed[idx >> 2] = _oq_pack[tid] | (_oq_pack[tid + 1] << 8) |
+                                   (_oq_pack[tid + 2] << 16) |
+                                   (_oq_pack[tid + 3] << 24);
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 }
 
@@ -255,19 +417,38 @@ float qtensor_decode_v<let BITS : int>(uint* packed, gindex_t idx, float2 mm) {
 }
 
 [ForceInline]
+uint qtensor_quantize_v_scaled<let BITS : int>(float v, float v_min,
+                                               float v_scale) {
+    float qmax = float((1 << BITS) - 1);
+    return _oq_code(_oq_round((v - v_min) * v_scale), qmax);
+}
+
+[ForceInline]
 uint qtensor_quantize_v<let BITS : int>(float v, float2 mm) {
     float qmax = float((1 << BITS) - 1);
     float range = max(mm.y - mm.x, 1e-30f);
     return _oq_code(_oq_round(qmax * (v - mm.x) / range), qmax);
 }
 
-// Cooperative packed store of one cell's value code. Call from ALL 256
-// threads (barriers inside); `inside` gates the actual memory writes.
+// Cooperative packed store of one cell's value code. Wave-packs without
+// barriers when subgroup width covers a word; falls back to groupshared.
 [ForceInline]
 void qtensor_store<let BITS : int>(uint* packed, uint idx, uint tid,
                                    bool inside, uint q) {
+    uint cell = inside ? q : 0u;
+    const uint cells = (BITS == 16) ? 2u : 4u;
+    if (WaveGetLaneCount() >= cells) {
+        uint base = WaveGetLaneIndex() & ~(cells - 1u);
+        uint w = cell;
+        [ForceUnroll]
+        for (uint k = 1u; k < cells; ++k)
+            w |= WaveReadLaneAt(cell, base + k) << (uint(BITS) * k);
+        if ((tid & (cells - 1u)) == 0u && inside)
+            packed[idx / cells] = w;
+        return;
+    }
     GroupMemoryBarrierWithGroupSync();
-    _oq_pack[tid] = inside ? q : 0u;
+    _oq_pack[tid] = cell;
     GroupMemoryBarrierWithGroupSync();
     if (BITS == 16) {
         if ((tid & 1u) == 0u && inside)
@@ -323,15 +504,25 @@ uint qtlog_quantize_log<let BITS : int>(float log_v, float2 mm) {
     return _oq_code(_oq_round(qmax * (log_v - mm.x) / range), qmax);
 }
 
-// Cooperative packed store of one cell's log-code. Call from ALL 256 threads
-// (barriers inside); `inside` gates the actual memory writes. Subsumes the
-// CUDA 4-bit odd/even two-phase serialization: whole words are assembled in
-// groupshared and stored once.
+// Cooperative packed store of one cell's log-code. Wave-packs without
+// barriers when subgroup width covers a word; falls back to groupshared.
 [ForceInline]
 void qtlog_store<let BITS : int>(uint* packed, uint idx, uint tid,
                                  bool inside, uint q) {
+    uint cell = inside ? (BITS == 4 ? (q & 0xfu) : q) : 0u;
+    const uint cells = (BITS == 8) ? 4u : 8u;
+    if (WaveGetLaneCount() >= cells) {
+        uint base = WaveGetLaneIndex() & ~(cells - 1u);
+        uint w = cell;
+        [ForceUnroll]
+        for (uint k = 1u; k < cells; ++k)
+            w |= WaveReadLaneAt(cell, base + k) << (uint(BITS) * k);
+        if ((tid & (cells - 1u)) == 0u && inside)
+            packed[idx / cells] = w;
+        return;
+    }
     GroupMemoryBarrierWithGroupSync();
-    _oq_pack[tid] = inside ? q : 0u;
+    _oq_pack[tid] = cell;
     GroupMemoryBarrierWithGroupSync();
     if (BITS == 8) {
         if ((tid & 3u) == 0u && inside)
@@ -485,11 +676,21 @@ void oq_state_read<let PRIMS : int>(bool quant, uint* packed, float4* bounds,
                                     out float g2[PRIMS]) {
     if (quant) {
         float4 mm_old = bounds[block_id];
+        if (!_oq_finite(mm_old.x) || !_oq_finite(mm_old.y)) {
+            mm_old.x = 0.0f; mm_old.y = 0.0f;
+        }
+        if (!_oq_finite(mm_old.z) || !_oq_finite(mm_old.w)) {
+            mm_old.z = 0.0f; mm_old.w = 0.0f;
+        }
+        float u_scale = (mm_old.y - mm_old.x) * (1.0f / 65535.0f);
+        float s_scale = (mm_old.w - mm_old.z) * (1.0f / 65535.0f);
+        uint base = uint(PRIMS) * gid;
         [ForceUnroll]
         for (int i = 0; i < PRIMS; i++) {
-            float2 ab = qadam_decode_g1g2<16>(packed,
-                                              uint(PRIMS) * gid + uint(i),
-                                              mm_old);
+            uint w = packed[base + uint(i)];
+            float2 ab = _qadam_g1g2_of(float2(
+                mm_old.x + u_scale * float(w & 0xffffu),
+                mm_old.z + s_scale * float(w >> 16)));
             g1[i] = ab.x;
             g2[i] = ab.y;
         }
@@ -515,13 +716,47 @@ void oq_accum_us<let PRIMS : int>(float g1[PRIMS], float g2[PRIMS],
     }
 }
 
+// Compute (u, log_s) once, update bounds, and save for oq_state_encode_us.
 [ForceInline]
-void oq_state_encode<let PRIMS : int>(uint* packed, uint gid, float g1[PRIMS],
-                                      float g2[PRIMS], float4 mm) {
+void oq_accum_us_save<let PRIMS : int>(float g1[PRIMS], float g2[PRIMS],
+                                       out float2 us_out[PRIMS],
+                                       inout float4 mm) {
     [ForceUnroll]
     for (int i = 0; i < PRIMS; i++) {
         float2 us = qadam_g1g2_to_us(g1[i], g2[i]);
-        uint2 q = qadam_quantize_us<16>(us.x, us.y, mm);
-        packed[uint(PRIMS) * gid + uint(i)] = q.x | (q.y << 16);
+        us_out[i] = us;
+        mm.x = min(mm.x, us.x);
+        mm.y = max(mm.y, us.x);
+        mm.z = min(mm.z, us.y);
+        mm.w = max(mm.w, us.y);
+    }
+}
+
+[ForceInline]
+void oq_state_encode_us<let PRIMS : int>(uint* packed, uint gid,
+                                         float2 us[PRIMS], float4 mm) {
+    float u_scale = 65535.0f / max(mm.y - mm.x, kAdamEps);
+    float s_scale = 65535.0f / max(mm.w - mm.z, kAdamEps);
+    uint base = uint(PRIMS) * gid;
+    [ForceUnroll]
+    for (int i = 0; i < PRIMS; i++) {
+        uint2 q = qadam_quantize_us_scaled<16>(us[i].x, us[i].y,
+                                               mm.x, u_scale, mm.z, s_scale);
+        packed[base + uint(i)] = q.x | (q.y << 16);
+    }
+}
+
+[ForceInline]
+void oq_state_encode<let PRIMS : int>(uint* packed, uint gid, float g1[PRIMS],
+                                      float g2[PRIMS], float4 mm) {
+    float u_scale = 65535.0f / max(mm.y - mm.x, kAdamEps);
+    float s_scale = 65535.0f / max(mm.w - mm.z, kAdamEps);
+    uint base = uint(PRIMS) * gid;
+    [ForceUnroll]
+    for (int i = 0; i < PRIMS; i++) {
+        float2 us = qadam_g1g2_to_us(g1[i], g2[i]);
+        uint2 q = qadam_quantize_us_scaled<16>(us.x, us.y,
+                                               mm.x, u_scale, mm.z, s_scale);
+        packed[base + uint(i)] = q.x | (q.y << 16);
     }
 }

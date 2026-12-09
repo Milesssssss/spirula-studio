@@ -48,6 +48,7 @@ void fused_adamtr_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     if (idx >= p.num_gs) return;
 
     float step_size = p.lr / p.bias_correction1;
+    float inv_bc2 = 1.0f / p.bias_correction2;
 
     float3 x = float3(p.rgbs[3 * idx], p.rgbs[3 * idx + 1],
                       p.rgbs[3 * idx + 2]);
@@ -79,9 +80,9 @@ void fused_adamtr_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     m_val = kTrBeta1 * m_val + (1.0f - kTrBeta1) * v;
     v_val = kTrBeta2 * v_val + (1.0f - kTrBeta2) * v * v;
 
-    float3 denom = float3(sqrt(max(v_val.x / p.bias_correction2, 0.0f)),
-                          sqrt(max(v_val.y / p.bias_correction2, 0.0f)),
-                          sqrt(max(v_val.z / p.bias_correction2, 0.0f))) +
+    float3 denom = float3(sqrt(max(v_val.x * inv_bc2, 0.0f)),
+                          sqrt(max(v_val.y * inv_bc2, 0.0f)),
+                          sqrt(max(v_val.z * inv_bc2, 0.0f))) +
                    float3(p.eps, p.eps, p.eps);
     float3 delta = float3(-step_size, -step_size, -step_size) *
                    (m_val / denom);
@@ -161,20 +162,24 @@ void fused_adamtr_rgb_sh(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     uint idx = (wg.y * p.wgs_per_row + wg.x) * 256 + tid;
     if (idx >= p.num_params) return;
 
-    float step_size = p.lr / p.bias_correction1;
+    float inv_bc1 = 1.0f / p.bias_correction1;
+    float inv_bc2 = 1.0f / p.bias_correction2;
+    float step_size = p.lr * inv_bc1;
 
     float x = p.param[idx];
     float v = p.grad[idx];
     float m_val = p.exp_avg[idx];
     float v_val = p.exp_avg_sq[idx];
 
-    uint c_row = idx % (3 * p.num_sh);
-    if (c_row >= p.sb_first) {
+    uint row_len = 3u * p.num_sh;
+    uint splat = idx / row_len;
+    uint c_row = idx - splat * row_len;
+    if (p.sb_first != kSbNoLobes && c_row >= p.sb_first) {
         v *= p.grad_scale;
         m_val = kTrBeta1 * m_val + (1.0f - kTrBeta1) * v;
         v_val = kTrBeta2 * v_val + (1.0f - kTrBeta2) * v * v;
-        float d = -(p.sb_lr / p.bias_correction1) * m_val /
-                  (sqrt(max(v_val / p.bias_correction2, 0.0f)) + p.eps);
+        float d = -(p.sb_lr * inv_bc1) * m_val /
+                  (sqrt(max(v_val * inv_bc2, 0.0f)) + p.eps);
         p.param[idx] = x + (isfinite(d) ? d : 0.0f);
         p.exp_avg[idx] = m_val;
         p.exp_avg_sq[idx] = v_val;
@@ -186,17 +191,17 @@ void fused_adamtr_rgb_sh(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // SH stays in coefficient space -- the DC reparameterization does not
     // extend here, because linearizing it about the DC colour needs
     // |sh| << c, which 3DGS does not satisfy.
-    float c = p.rgbs[(idx / (3 * p.num_sh)) * 3 + (idx % 3)] * kTrSh0 + 0.5f;
+    float c = p.rgbs[splat * 3u + (c_row % 3u)] * kTrSh0 + 0.5f;
     if (kIsLinear != 0) v /= linear_rgb_to_srgb_grad(c);
 
     m_val = kTrBeta1 * m_val + (1.0f - kTrBeta1) * v;
     v_val = kTrBeta2 * v_val + (1.0f - kTrBeta2) * v * v;
 
-    float denom = sqrt(max(v_val / p.bias_correction2, 0.0f)) + p.eps;
+    float denom = sqrt(max(v_val * inv_bc2, 0.0f)) + p.eps;
     float delta = -step_size * (m_val / denom);
 
     // Trust region
-    float opac = _tr_sigmoid(p.opacities[idx / (3 * p.num_sh)]);
+    float opac = _tr_sigmoid(p.opacities[splat]);
     c = max(c, (1.0f / 255.0f) * (1.0f / 255.0f));
     float clip = kTrSh0 * sqrt(max(4.0f * p.eps_tr * c / max(opac, 1e-12f),
                                    0.0f));

@@ -192,17 +192,29 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
         int cid = (kPacked != 0) ? p.camera_ids[idx] : cid_t;
         if (aabb16_is_empty(p.aabb[idx]))
             continue;
-        PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
-                                          p.dist_coeffs, uint(cid));
         if (kEval3d != 0) {
             float* v_row = scrg_row(p.vs_screen, idx);
-            pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, scrg_scale(v_row),
-                                 scrg_opac(v_row), g);
+            float3 v_ss = scrg_scale(v_row);
+            float v_so = scrg_opac(v_row);
+            if (v_ss.x == 0.0f && v_ss.y == 0.0f && v_ss.z == 0.0f && v_so == 0.0f)
+                continue;
+            PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
+                                              p.dist_coeffs, uint(cid));
+            pb_vjp_3dgut<cam, D>(s, c, p.width, p.height, v_ss, v_so, g);
         } else {
             float* v_row = scr2_row(p.vs_screen, idx);
-            pb_vjp_2d<cam, D>(s, c, p.width, p.height, scr2_xy(v_row),
-                              scr2_depth(v_row), scr2_conic(v_row),
-                              scr2_opac(v_row), g);
+            float2 v_xy = scr2_xy(v_row);
+            float v_depth = scr2_depth(v_row);
+            float3 v_conic = scr2_conic(v_row);
+            float v_opac = scr2_opac(v_row);
+            if (v_xy.x == 0.0f && v_xy.y == 0.0f && v_depth == 0.0f &&
+                v_conic.x == 0.0f && v_conic.y == 0.0f && v_conic.z == 0.0f &&
+                v_opac == 0.0f)
+                continue;
+            PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
+                                              p.dist_coeffs, uint(cid));
+            pb_vjp_2d<cam, D>(s, c, p.width, p.height, v_xy, v_depth, v_conic,
+                              v_opac, g);
         }
     }
     for (int cid_t = cid_0; cid_t < cid_1; ++cid_t) {
@@ -210,10 +222,12 @@ void _fpbo_camera_loop<let cam : CameraModelType, D : ICameraDistortion>(
         int cid = (kPacked != 0) ? p.camera_ids[idx] : cid_t;
         if (aabb16_is_empty(p.aabb[idx]))
             continue;
-        PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
-                                          p.dist_coeffs, uint(cid));
         float3 v_rgb = kEval3d != 0 ? scrg_rgb(scrg_row(p.vs_screen, idx))
                                     : scr2_rgb(scr2_row(p.vs_screen, idx));
+        if (v_rgb.x == 0.0f && v_rgb.y == 0.0f && v_rgb.z == 0.0f)
+            continue;
+        PbCamera<D> c = pb_load_camera<D>(p.viewmats, p.intrins,
+                                          p.dist_coeffs, uint(cid));
         pb_color_vjp<D>(s, c, row, int(p.sb_base), v_rgb, g);
     }
 }
@@ -298,19 +312,25 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             }
         }
 
-        // per-splat regularizers -> gradient
-        float v_losses[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-        float3 v_scale_t;
-        float v_opac_t;
-        float4 v_quat_t;
-        per_splat_losses_bwd(s.scale, s.in_opacity, s.quat, v_losses,
-                             v_scale_t, v_opac_t, v_quat_t,
-                             p.mcmc_opacity_reg_weight,
-                             p.mcmc_scale_reg_weight, p.max_gauss_ratio,
-                             p.scale_regularization_weight,
-                             p.erank_reg_weight, p.erank_reg_weight_s3,
-                             p.quat_norm_reg_weight, p.surfel != 0);
-        if (regularize) {
+        // per-splat regularizers (skipped on unrendered splats or zero weights)
+        bool any_reg =
+            p.mcmc_opacity_reg_weight != 0.0f ||
+            p.mcmc_scale_reg_weight != 0.0f ||
+            p.scale_regularization_weight != 0.0f ||
+            p.erank_reg_weight != 0.0f || p.erank_reg_weight_s3 != 0.0f ||
+            p.quat_norm_reg_weight != 0.0f;
+        if (regularize && any_reg) {
+            float v_losses[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+            float3 v_scale_t;
+            float v_opac_t;
+            float4 v_quat_t;
+            per_splat_losses_bwd(s.scale, s.in_opacity, s.quat, v_losses,
+                                 v_scale_t, v_opac_t, v_quat_t,
+                                 p.mcmc_opacity_reg_weight,
+                                 p.mcmc_scale_reg_weight, p.max_gauss_ratio,
+                                 p.scale_regularization_weight,
+                                 p.erank_reg_weight, p.erank_reg_weight_s3,
+                                 p.quat_norm_reg_weight, p.surfel != 0);
             g.v_scale += v_scale_t;
             g.v_quat += v_quat_t;
             g.v_opacity += v_opac_t;
@@ -320,20 +340,16 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     }
 
     // ---- optimizer ----
-    float step = 0.0f;
-    if (inside)
-        step = float(p.has_steps != 0 ? p.steps[gid] : p.scalar_step);
-    float ibc1 = 1.0f / (1.0f - pow(kFpboBeta1, step));
-    float ibc2 = 1.0f / (1.0f - pow(kFpboBeta2, step));
+    int step_i = p.has_steps != 0 ? p.steps[inside ? gid : 0u] : p.scalar_step;
+    float ibc1, ibc2;
+    oq_wave_bias_correction(step_i, kFpboBeta1, kFpboBeta2, ibc1, ibc2);
 
-    // Hoisted quantized-state registers + per-thread (u, log_s) bounds.
-    // Zero-init: assigned under `inside` in the per-attribute update blocks
-    // and consumed under the same guard by oq_state_encode below.
-    float nq_g1_scale[3] = {}, nq_g2_scale[3] = {};
-    float nq_g1_quat[4] = {}, nq_g2_quat[4] = {};
-    float nq_g1_opac[1] = {}, nq_g2_opac[1] = {};
-    float nq_g1_mean[3] = {}, nq_g2_mean[3] = {};
-    float nq_g1_dc[3] = {}, nq_g2_dc[3] = {};
+    // Hoisted quantized-state (u, log_s) + per-thread bounds.
+    float2 nq_us_scale[3] = {};
+    float2 nq_us_quat[4] = {};
+    float2 nq_us_opac[1] = {};
+    float2 nq_us_mean[3] = {};
+    float2 nq_us_dc[3] = {};
     float4 nq_mm_scale = float4(1e30f, -1e30f, 1e30f, -1e30f);
     float4 nq_mm_quat = float4(1e30f, -1e30f, 1e30f, -1e30f);
     float4 nq_mm_opac = float4(1e30f, -1e30f, 1e30f, -1e30f);
@@ -341,6 +357,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float4 nq_mm_dc = float4(1e30f, -1e30f, 1e30f, -1e30f);
 
     // update scales
+    float3 new_scale_saved = float3(0.0f);
     if (inside) {
         float g1[3], g2[3];
         oq_state_read<3>(kNonShQuant != 0, p.nq_scales_packed,
@@ -363,16 +380,12 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                           (oq_sqrt3(g2v * ibc2) + float3(kFpboEps));
         // 2DGS: z stays at or below the disc, so a collapsed disc reads as dead.
         if (p.surfel != 0) new_scale.z = min(new_scale.z, max(new_scale.x, new_scale.y));
+        new_scale_saved = new_scale;
         p.scales[3 * gid] = new_scale.x;
         p.scales[3 * gid + 1] = new_scale.y;
         p.scales[3 * gid + 2] = new_scale.z;
         if (kNonShQuant != 0) {
-            [ForceUnroll]
-            for (int i = 0; i < 3; i++) {
-                nq_g1_scale[i] = g1[i];
-                nq_g2_scale[i] = g2[i];
-            }
-            oq_accum_us<3>(g1, g2, nq_mm_scale);
+            oq_accum_us_save<3>(g1, g2, nq_us_scale, nq_mm_scale);
         } else {
             [ForceUnroll]
             for (int i = 0; i < 3; i++) {
@@ -406,12 +419,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         p.quats[4 * gid + 2] = new_quat.z;
         p.quats[4 * gid + 3] = new_quat.w;
         if (kNonShQuant != 0) {
-            [ForceUnroll]
-            for (int i = 0; i < 4; i++) {
-                nq_g1_quat[i] = g1[i];
-                nq_g2_quat[i] = g2[i];
-            }
-            oq_accum_us<4>(g1, g2, nq_mm_quat);
+            oq_accum_us_save<4>(g1, g2, nq_us_quat, nq_mm_quat);
         } else {
             [ForceUnroll]
             for (int i = 0; i < 4; i++) {
@@ -435,9 +443,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
                              (sqrt(max(g2[0] * ibc2, 0.0f)) + kFpboEps);
         p.opacities[gid] = new_opac;
         if (kNonShQuant != 0) {
-            nq_g1_opac[0] = g1[0];
-            nq_g2_opac[0] = g2[0];
-            oq_accum_us<1>(g1, g2, nq_mm_opac);
+            oq_accum_us_save<1>(g1, g2, nq_us_opac, nq_mm_opac);
         } else {
             p.g1_opacities[gid] = g1[0];
             p.g2_opacities[gid] = g2[0];
@@ -452,6 +458,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     }
 
     // update means (optionally scale-agnostic)
+    float3 new_mean_saved = float3(0.0f);
     if (inside) {
         float g1[3], g2[3];
         oq_state_read<3>(kNonShQuant != 0, p.nq_means_packed,
@@ -487,16 +494,12 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float3 new_mean =
             s.mean - p.lr_means * ibc1 * g1v /
                          (oq_sqrt3(g2v * ibc2) + float3(kFpboEps));
+        new_mean_saved = new_mean;
         p.means[3 * gid] = new_mean.x;
         p.means[3 * gid + 1] = new_mean.y;
         p.means[3 * gid + 2] = new_mean.z;
         if (kNonShQuant != 0) {
-            [ForceUnroll]
-            for (int i = 0; i < 3; i++) {
-                nq_g1_mean[i] = g1[i];
-                nq_g2_mean[i] = g2[i];
-            }
-            oq_accum_us<3>(g1, g2, nq_mm_mean);
+            oq_accum_us_save<3>(g1, g2, nq_us_mean, nq_mm_mean);
         } else {
             [ForceUnroll]
             for (int i = 0; i < 3; i++) {
@@ -510,8 +513,8 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float4 projective_state = p.depth_states[gid];
         float3 projective_anchor = p.depth_centers[max(int(projective_state.x),1)-1].xyz;
         float3 projective_camera = p.depth_centers[p.depth_cameras[0]].xyz;
-        float3 mean = float3(p.means[3*gid],p.means[3*gid+1],p.means[3*gid+2]);
-        float3 scale = float3(p.scales[3*gid],p.scales[3*gid+1],p.scales[3*gid+2]);
+        float3 mean = new_mean_saved;
+        float3 scale = new_scale_saved;
         projective_depth_update(projective_anchor,projective_camera,p.depth_lr,p.depth_angular_lr,
             p.depth_photo != 0,p.depth_relative != 0,projective_gradient,p.depth_information[gid],
             projective_state,mean,scale,p.depth_has_bound != 0 ? p.depth_angular_bound[gid] : -1.f);
@@ -559,12 +562,7 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         p.features_dc[3 * gid + 1] = new_dc.y;
         p.features_dc[3 * gid + 2] = new_dc.z;
         if (kNonShQuant != 0) {
-            [ForceUnroll]
-            for (int i = 0; i < 3; i++) {
-                nq_g1_dc[i] = g1[i];
-                nq_g2_dc[i] = g2[i];
-            }
-            oq_accum_us<3>(g1, g2, nq_mm_dc);
+            oq_accum_us_save<3>(g1, g2, nq_us_dc, nq_mm_dc);
         } else {
             [ForceUnroll]
             for (int i = 0; i < 3; i++) {
@@ -574,30 +572,27 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         }
     }
 
-    // Non-SH Adam-state quant: block-reduce per-attribute bounds, write,
-    // encode against the fresh block-wide bound.
+    // Non-SH Adam-state quant: batch all five bounds behind one barrier.
     if (kNonShQuant != 0) {
-        nq_mm_scale = oq_block_reduce_mm4(nq_mm_scale, tid);
-        if (tid == 0 && blk_ok) p.nq_scales_bounds[block_id] = nq_mm_scale;
-        nq_mm_quat = oq_block_reduce_mm4(nq_mm_quat, tid);
-        if (tid == 0 && blk_ok) p.nq_quats_bounds[block_id] = nq_mm_quat;
-        nq_mm_opac = oq_block_reduce_mm4(nq_mm_opac, tid);
-        if (tid == 0 && blk_ok) p.nq_opacities_bounds[block_id] = nq_mm_opac;
-        nq_mm_mean = oq_block_reduce_mm4(nq_mm_mean, tid);
-        if (tid == 0 && blk_ok) p.nq_means_bounds[block_id] = nq_mm_mean;
-        nq_mm_dc = oq_block_reduce_mm4(nq_mm_dc, tid);
-        if (tid == 0 && blk_ok) p.nq_dc_bounds[block_id] = nq_mm_dc;
+        oq_block_reduce_5x_mm4(nq_mm_scale, nq_mm_quat, nq_mm_opac,
+                               nq_mm_mean, nq_mm_dc, tid);
+        if (tid == 0 && blk_ok) {
+            p.nq_scales_bounds[block_id] = nq_mm_scale;
+            p.nq_quats_bounds[block_id] = nq_mm_quat;
+            p.nq_opacities_bounds[block_id] = nq_mm_opac;
+            p.nq_means_bounds[block_id] = nq_mm_mean;
+            p.nq_dc_bounds[block_id] = nq_mm_dc;
+        }
         if (inside) {
-            oq_state_encode<3>(p.nq_scales_packed, gid, nq_g1_scale,
-                                nq_g2_scale, nq_mm_scale);
-            oq_state_encode<4>(p.nq_quats_packed, gid, nq_g1_quat,
-                                nq_g2_quat, nq_mm_quat);
-            oq_state_encode<1>(p.nq_opacities_packed, gid, nq_g1_opac,
-                                nq_g2_opac, nq_mm_opac);
-            oq_state_encode<3>(p.nq_means_packed, gid, nq_g1_mean,
-                                nq_g2_mean, nq_mm_mean);
-            oq_state_encode<3>(p.nq_dc_packed, gid, nq_g1_dc, nq_g2_dc,
-                                nq_mm_dc);
+            oq_state_encode_us<3>(p.nq_scales_packed, gid, nq_us_scale,
+                                  nq_mm_scale);
+            oq_state_encode_us<4>(p.nq_quats_packed, gid, nq_us_quat,
+                                  nq_mm_quat);
+            oq_state_encode_us<1>(p.nq_opacities_packed, gid, nq_us_opac,
+                                  nq_mm_opac);
+            oq_state_encode_us<3>(p.nq_means_packed, gid, nq_us_mean,
+                                  nq_mm_mean);
+            oq_state_encode_us<3>(p.nq_dc_packed, gid, nq_us_dc, nq_mm_dc);
         }
     }
 
@@ -690,80 +685,69 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float4 quant_bounds =
             inside ? p.sh_quant_bounds[block_id]
                    : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (!_oq_finite(quant_bounds.x) || !_oq_finite(quant_bounds.y)) {
+            quant_bounds.x = 0.0f; quant_bounds.y = 0.0f;
+        }
+        if (!_oq_finite(quant_bounds.z) || !_oq_finite(quant_bounds.w)) {
+            quant_bounds.z = 0.0f; quant_bounds.w = 0.0f;
+        }
         float4 mm = float4(1e30f, -1e30f, 1e30f, -1e30f);
         float2 sh_value_old_mm =
             inside ? p.sh_value_bounds[block_id] : float2(0.0f, 0.0f);
+        if (!_oq_finite(sh_value_old_mm.x) || !_oq_finite(sh_value_old_mm.y)) {
+            sh_value_old_mm.x = 0.0f; sh_value_old_mm.y = 0.0f;
+        }
         float2 sh_value_new_mm = float2(1e30f, -1e30f);
-
-        // Held until after the bounds reduce the encode ranges come from,
-        // as the codec's (u, log_s) primitives rather than (g1, g2) so
-        // reduce and encode share one qadam_g1g2_to_us per cell.
-        float3 sh_updated_vals[kVcMaxShCoeffs] = {};
-        float3 u_sh_vals[kVcMaxShCoeffs] = {};
-        float3 s_sh_vals[kVcMaxShCoeffs] = {};
-        float3 sb_updated_vals[kVcMaxSbCoeffs] = {};
-        float3 u_sb_vals[kVcMaxSbCoeffs] = {};
-        float3 s_sb_vals[kVcMaxSbCoeffs] = {};
         const int sb_c0 = 3 * int(p.sb_base);
 
+        // Coalesced whole-word two-pass avoids 1.4 KB per-thread stack spills.
+        uint* wp_s = elem_at(p.sh_packed, sh_base >> 1);
+        uint* wp_v = elem_at(p.sh_value_packed, sh_base >> 1);
+        const float inv8 = 1.0f / 255.0f;
+        const float inv16 = 1.0f / 65535.0f;
+        const float u_span = quant_bounds.y - quant_bounds.x;
+        const float s_span = quant_bounds.w - quant_bounds.z;
+        const float v_span = sh_value_old_mm.y - sh_value_old_mm.x;
+        float3 inv_srgb_grad = float3(1.0f);
+        if (kColorTrust != 0 && inside) {
+            inv_srgb_grad.x = 1.0f / linear_rgb_to_srgb_grad(c_dc.x);
+            inv_srgb_grad.y = 1.0f / linear_rgb_to_srgb_grad(c_dc.y);
+            inv_srgb_grad.z = 1.0f / linear_rgb_to_srgb_grad(c_dc.z);
+        }
+
         if (inside) {
+            uint ws = 0u, wv = 0u;
             [ForceUnroll]
             for (int j = 0; j < kVcMaxShCoeffs; ++j) {
                 if (j >= num_sh) continue;
-                float3 g1v, g2v;
                 [ForceUnroll]
-                for (int ch = 0; ch < 3; ch++) {
-                    float2 ab = qadam_decode_g1g2<8>(
-                        p.sh_packed,
-                        sh_cell_at_w(sh_base, 3 * j + ch, shq.pair_pitch),
-                        quant_bounds);
-                    g1v[ch] = ab.x;
-                    g2v[ch] = ab.y;
-                }
-                float3 sh_coeff;
-                [ForceUnroll]
-                for (int ch = 0; ch < 3; ch++)
-                    sh_coeff[ch] = qtensor_decode_v<16>(
-                        p.sh_value_packed,
-                        sh_cell_at_w(sh_base, 3 * j + ch, shq.pair_pitch),
-                        sh_value_old_mm);
-                float3 v_sh_coeff = float3(g.v_sh[j].x, g.v_sh[j].y,
-                                           g.v_sh[j].z) +
-                                    reg_weight * sh_coeff;
-                if (kColorTrust != 0) {
-                    v_sh_coeff.x /= linear_rgb_to_srgb_grad(c_dc.x);
-                    v_sh_coeff.y /= linear_rgb_to_srgb_grad(c_dc.y);
-                    v_sh_coeff.z /= linear_rgb_to_srgb_grad(c_dc.z);
-                }
-                float3 g1_upd = kFpboBeta1 * g1v +
-                                (1.0f - kFpboBeta1) * v_sh_coeff;
-                float3 g2_upd = kFpboBeta2 * g2v +
-                                (1.0f - kFpboBeta2) * v_sh_coeff *
-                                    v_sh_coeff;
-                float3 denom = oq_sqrt3(g2_upd * ibc2) + float3(kFpboEps);
-                float3 sh_delta = float3(-lr_sh) * (g1_upd / denom);
-                if (kColorTrust != 0) {
-                    sh_delta = clamp(sh_delta, -clip_dc, clip_dc);
-                    sh_delta.x = isfinite(sh_delta.x) ? sh_delta.x : 0.0f;
-                    sh_delta.y = isfinite(sh_delta.y) ? sh_delta.y : 0.0f;
-                    sh_delta.z = isfinite(sh_delta.z) ? sh_delta.z : 0.0f;
-                }
-                float3 sh_updated = sh_coeff + sh_delta;
-                sh_updated_vals[j] = sh_updated;
-                sh_value_new_mm.x =
-                    min(min(min(sh_value_new_mm.x, sh_updated.x),
-                            sh_updated.y),
-                        sh_updated.z);
-                sh_value_new_mm.y =
-                    max(max(max(sh_value_new_mm.y, sh_updated.x),
-                            sh_updated.y),
-                        sh_updated.z);
-
-                [ForceUnroll]
-                for (int ch = 0; ch < 3; ch++) {
-                    float2 us = qadam_g1g2_to_us(g1_upd[ch], g2_upd[ch]);
-                    u_sh_vals[j][ch] = us.x;
-                    s_sh_vals[j][ch] = us.y;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const int c = 3 * j + ch;
+                    if ((c & 1) == 0) {
+                        uint wi = uint(c >> 1) * 256u;
+                        ws = wp_s[wi];
+                        wv = wp_v[wi];
+                    }
+                    uint sh = (c & 1) != 0 ? (ws >> 16) : (ws & 0xffffu);
+                    uint vh = (c & 1) != 0 ? (wv >> 16) : (wv & 0xffffu);
+                    float2 ab = _qadam_g1g2_of(float2(
+                        quant_bounds.x + u_span * (float(sh & 0xffu) * inv8),
+                        quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
+                    float sh_coeff = sh_value_old_mm.x + v_span * (float(vh) * inv16);
+                    float v_sh_coeff = g.v_sh[j][ch] + reg_weight * sh_coeff;
+                    if (kColorTrust != 0) v_sh_coeff *= inv_srgb_grad[ch];
+                    float g1_upd = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v_sh_coeff;
+                    float g2_upd = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v_sh_coeff * v_sh_coeff;
+                    float sh_delta = -lr_sh * g1_upd / (sqrt(max(g2_upd * ibc2, 0.0f)) + kFpboEps);
+                    if (kColorTrust != 0) {
+                        float clip = clip_dc[ch];
+                        sh_delta = clamp(sh_delta, -clip, clip);
+                        sh_delta = isfinite(sh_delta) ? sh_delta : 0.0f;
+                    }
+                    float sh_updated = sh_coeff + sh_delta;
+                    sh_value_new_mm.x = min(sh_value_new_mm.x, sh_updated);
+                    sh_value_new_mm.y = max(sh_value_new_mm.y, sh_updated);
+                    float2 us = qadam_g1g2_to_us(g1_upd, g2_upd);
                     mm.x = min(mm.x, us.x);
                     mm.y = max(mm.y, us.x);
                     mm.z = min(mm.z, us.y);
@@ -772,34 +756,33 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             }
             for (int l = 0; l < kSbLobes; ++l) {
                 [ForceUnroll]
-                for (int i = 0; i < 6; i++) {
+                for (int i = 0; i < 6; ++i) {
                     const int k = 6 * l + i;
-                    gindex_t cell =
-                        sh_cell_at_w(sh_base, sb_c0 + k, shq.pair_pitch);
-                    float2 ab =
-                        qadam_decode_g1g2<8>(p.sh_packed, cell, quant_bounds);
-                    const float x = qtensor_decode_v<16>(
-                        p.sh_value_packed, cell, sh_value_old_mm);
-                    const float v = g.v_sb[k / 3][k % 3];
+                    const int c = sb_c0 + k;
+                    if ((c & 1) == 0 || k == 0) {
+                        uint wi = uint(c >> 1) * 256u;
+                        ws = wp_s[wi];
+                        wv = wp_v[wi];
+                    }
+                    uint sh = (c & 1) != 0 ? (ws >> 16) : (ws & 0xffffu);
+                    uint vh = (c & 1) != 0 ? (wv >> 16) : (wv & 0xffffu);
+                    float2 ab = _qadam_g1g2_of(float2(
+                        quant_bounds.x + u_span * (float(sh & 0xffu) * inv8),
+                        quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
+                    float x = sh_value_old_mm.x + v_span * (float(vh) * inv16);
+                    float v = g.v_sb[k / 3][k % 3];
                     float g1 = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v;
                     float g2 = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v * v;
-                    const float x_new = x - lr_sb * g1 /
-                        (sqrt(max(g2 * ibc2, 0.0f)) + kFpboEps);
+                    float x_new = x - lr_sb * g1 / (sqrt(max(g2 * ibc2, 0.0f)) + kFpboEps);
                     float2 us = qadam_g1g2_to_us(g1, g2);
-                    u_sb_vals[k / 3][k % 3] = us.x;
-                    s_sb_vals[k / 3][k % 3] = us.y;
                     mm.x = min(mm.x, us.x);
                     mm.y = max(mm.y, us.x);
                     mm.z = min(mm.z, us.y);
                     mm.w = max(mm.w, us.y);
-                    sb_updated_vals[k / 3][k % 3] = x_new;
                     sh_value_new_mm.x = min(sh_value_new_mm.x, x_new);
                     sh_value_new_mm.y = max(sh_value_new_mm.y, x_new);
                 }
             }
-            // SH-degree warmup: inactive cells zero-encode after the reduce;
-            // expand this thread's bound so 0 is inside both value and
-            // (u, log_s) ranges.
             if (p.sb_base > uint(num_sh)) {
                 sh_value_new_mm.x = min(sh_value_new_mm.x, 0.0f);
                 sh_value_new_mm.y = max(sh_value_new_mm.y, 0.0f);
@@ -809,54 +792,92 @@ void fpbo(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             }
         }
 
-        mm = oq_block_reduce_mm4(mm, tid);
-        if (tid == 0 && blk_ok)
+        oq_block_reduce_mm4_mm2(mm, sh_value_new_mm, tid, mm, sh_value_new_mm);
+        if (tid == 0 && blk_ok) {
             p.sh_quant_bounds[block_id] = mm;
-
-        sh_value_new_mm = oq_block_reduce_mm2(sh_value_new_mm, tid);
-        if (tid == 0 && blk_ok)
             p.sh_value_bounds[block_id] = sh_value_new_mm;
+        }
 
-        // Direct whole-word writeback. A splat's cells sit two per u32 word
-        // and the words are transposed across the block, so lane stores for
-        // one word index are contiguous (docs/notes/sh-quant-layout.md).
+        const float u_qscale = 255.0f / max(mm.y - mm.x, kAdamEps);
+        const float s_qscale = 255.0f / max(mm.w - mm.z, kAdamEps);
+        const float v_qscale =
+            65535.0f / max(sh_value_new_mm.y - sh_value_new_mm.x, 1e-30f);
         float2 us0 = qadam_g1g2_to_us(0.0f, 0.0f);
-        uint2 q0 = qadam_quantize_us<8>(us0.x, us0.y, mm);
+        uint2 q0 = qadam_quantize_us_scaled<8>(us0.x, us0.y, mm.x, u_qscale,
+                                               mm.z, s_qscale);
         const uint warm_st = q0.x | (q0.y << 8);
-        const uint warm_vv = qtensor_quantize_v<16>(0.0f, sh_value_new_mm);
-        // sh_base is even in this layout, so the two word pointers are
-        // exact; the walk off them stays 32-bit past 2^32 cells.
-        uint* wp_s = elem_at(p.sh_packed, sh_base >> 1);
-        uint* wp_v = elem_at(p.sh_value_packed, sh_base >> 1);
+        const uint warm_vv = qtensor_quantize_v_scaled<16>(
+            0.0f, sh_value_new_mm.x, v_qscale);
         if (inside) {
             uint pend_s = 0, pend_v = 0, w = 0u;
+            uint ws = 0u, wv = 0u;
             [ForceUnroll]
             for (int j = 0; j < kVcMaxShCoeffs; ++j) {
                 if (j >= num_sh) continue;
                 [ForceUnroll]
                 for (int ch = 0; ch < 3; ++ch) {
-                    uint2 q = qadam_quantize_us<8>(u_sh_vals[j][ch],
-                                                   s_sh_vals[j][ch], mm);
-                    uint vv = qtensor_quantize_v<16>(sh_updated_vals[j][ch],
-                                                     sh_value_new_mm);
-                    _fp_emit_cell(uint(3 * j + ch), q.x | (q.y << 8), vv,
+                    const int c = 3 * j + ch;
+                    if ((c & 1) == 0) {
+                        ws = wp_s[w];
+                        wv = wp_v[w];
+                    }
+                    uint sh = (c & 1) != 0 ? (ws >> 16) : (ws & 0xffffu);
+                    uint vh = (c & 1) != 0 ? (wv >> 16) : (wv & 0xffffu);
+                    float2 ab = _qadam_g1g2_of(float2(
+                        quant_bounds.x + u_span * (float(sh & 0xffu) * inv8),
+                        quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
+                    float sh_coeff = sh_value_old_mm.x + v_span * (float(vh) * inv16);
+                    float v_sh_coeff = g.v_sh[j][ch] + reg_weight * sh_coeff;
+                    if (kColorTrust != 0) v_sh_coeff *= inv_srgb_grad[ch];
+                    float g1_upd = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v_sh_coeff;
+                    float g2_upd = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v_sh_coeff * v_sh_coeff;
+                    float sh_delta = -lr_sh * g1_upd / (sqrt(max(g2_upd * ibc2, 0.0f)) + kFpboEps);
+                    if (kColorTrust != 0) {
+                        float clip = clip_dc[ch];
+                        sh_delta = clamp(sh_delta, -clip, clip);
+                        sh_delta = isfinite(sh_delta) ? sh_delta : 0.0f;
+                    }
+                    float sh_updated = sh_coeff + sh_delta;
+                    float2 us = qadam_g1g2_to_us(g1_upd, g2_upd);
+                    uint2 q = qadam_quantize_us_scaled<8>(
+                        us.x, us.y, mm.x, u_qscale, mm.z, s_qscale);
+                    uint vv = qtensor_quantize_v_scaled<16>(
+                        sh_updated, sh_value_new_mm.x, v_qscale);
+                    _fp_emit_cell(uint(c), q.x | (q.y << 8), vv,
                                   wp_s, wp_v, pend_s, pend_v, w);
                 }
             }
-            // Inactive warmup bands take the zero encode, which the
-            // 0-inclusive fresh bounds make exact.
             for (uint c = uint(3 * num_sh); c < uint(sb_c0); ++c)
                 _fp_emit_cell(c, warm_st, warm_vv, wp_s, wp_v, pend_s,
                               pend_v, w);
-            for (int k = 0; k < sb_cells; ++k) {
-                uint2 q = qadam_quantize_us<8>(u_sb_vals[k / 3][k % 3],
-                                               s_sb_vals[k / 3][k % 3], mm);
-                uint vv = qtensor_quantize_v<16>(sb_updated_vals[k / 3][k % 3],
-                                                 sh_value_new_mm);
-                _fp_emit_cell(uint(sb_c0 + k), q.x | (q.y << 8), vv, wp_s,
-                              wp_v, pend_s, pend_v, w);
+            for (int l = 0; l < kSbLobes; ++l) {
+                [ForceUnroll]
+                for (int i = 0; i < 6; ++i) {
+                    const int k = 6 * l + i;
+                    const int c = sb_c0 + k;
+                    if ((c & 1) == 0 || k == 0) {
+                        ws = wp_s[w];
+                        wv = wp_v[w];
+                    }
+                    uint sh = (c & 1) != 0 ? (ws >> 16) : (ws & 0xffffu);
+                    uint vh = (c & 1) != 0 ? (wv >> 16) : (wv & 0xffffu);
+                    float2 ab = _qadam_g1g2_of(float2(
+                        quant_bounds.x + u_span * (float(sh & 0xffu) * inv8),
+                        quant_bounds.z + s_span * (float(sh >> 8) * inv8)));
+                    float x = sh_value_old_mm.x + v_span * (float(vh) * inv16);
+                    float v = g.v_sb[k / 3][k % 3];
+                    float g1 = kFpboBeta1 * ab.x + (1.0f - kFpboBeta1) * v;
+                    float g2 = kFpboBeta2 * ab.y + (1.0f - kFpboBeta2) * v * v;
+                    float x_new = x - lr_sb * g1 / (sqrt(max(g2 * ibc2, 0.0f)) + kFpboEps);
+                    float2 us = qadam_g1g2_to_us(g1, g2);
+                    uint2 q = qadam_quantize_us_scaled<8>(
+                        us.x, us.y, mm.x, u_qscale, mm.z, s_qscale);
+                    uint vv = qtensor_quantize_v_scaled<16>(
+                        x_new, sh_value_new_mm.x, v_qscale);
+                    _fp_emit_cell(uint(c), q.x | (q.y << 8), vv,
+                                  wp_s, wp_v, pend_s, pend_v, w);
+                }
             }
-            // The pad cell an odd cell count leaves in the last word.
             const uint R = 3u * p.num_sh_buffer;
             if ((R & 1u) != 0u)
                 _fp_emit_cell(R, warm_st, warm_vv, wp_s, wp_v, pend_s, pend_v,
