@@ -4,10 +4,6 @@
 
 #define _KERNEL_CUH_INC
 
-#ifndef NO_TORCH
-#define NO_TORCH
-#endif
-
 
 // Modified from https://github.com/nerfstudio-project/gsplat/blob/main/gsplat/cuda/csrc/RasterizeToPixels3DGSBwd.cu
 
@@ -111,6 +107,8 @@ __global__ void rasterize_to_pixels_bwd_kernel(
 #if IS_EVAL3D
     ,
     float *__restrict__ v_viewmats // [B, C, 4, 4]
+#else
+    , const float wrap_x    // > 0: x repeats every wrap_x pixels (an equirect panorama)
 #endif
 ) {
     auto block = cg::this_thread_block();
@@ -389,6 +387,11 @@ __global__ void rasterize_to_pixels_bwd_kernel(
     __shared__ int32_t surv[SURV_CAP];
     const float cull_bx0 = (float)(blockIdx.z * TILE_SIZE_DX);
     const float cull_by0 = (float)(blockIdx.y * TILE_SIZE_DY);
+#if !IS_EVAL3D
+    // The forward's micro-tile centre, which picks a seam splat's copy there.
+    const float wrap_cx =
+        (float)(blockIdx.z * TILE_SIZE_DX / TILE_SIZE_X * TILE_SIZE_X) + 0.5f * TILE_SIZE_X;
+#endif
 
   // Nothing past the tile's deepest surviving fragment can contribute.
   for (int32_t scan_end = min(range_end - 1, bin_max); scan_end >= range_start; ) {
@@ -417,6 +420,7 @@ __global__ void rasterize_to_pixels_bwd_kernel(
             float3 c_conic = splat_sbuffer.conic(sid);
             float2 c_xy = splat_sbuffer.xy(sid);
             float c_ex = c_xy.x, c_ey = c_xy.y;
+            if (wrap_x > 0.0f) c_ex += wrap_x * rintf((wrap_cx - c_ex) / wrap_x);
             if (c_opac > ALPHA_THRESHOLD) {
                 float kk = 0.5f / kernel_reach(c_opac, kernel_cut);
                 float3 inv_cov = { c_conic.x*kk, c_conic.y*kk, c_conic.z*kk };
@@ -477,6 +481,9 @@ __global__ void rasterize_to_pixels_bwd_kernel(
             #endif
             } else {
                 splat.load(splat_wbuffer, splat_sbuffer, splat_wid, splat_sid);
+            #if !IS_EVAL3D
+                if (wrap_x > 0.0f) splat.xy.x += wrap_x * rintf((wrap_cx - splat.xy.x) / wrap_x);
+            #endif
             }
         }
 
@@ -880,6 +887,8 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
 #if IS_EVAL3D
     ,
     float *__restrict__ v_viewmats // [B, C, 4, 4]
+#else
+    , const float wrap_x    // > 0: x repeats every wrap_x pixels (an equirect panorama)
 #endif
 ) {
     dim3 threads = {dist_any(dist_type) ?
@@ -928,6 +937,8 @@ void rasterize_to_pixels_bwd_kernel_wrapper(
         kernel_cut
     #if IS_EVAL3D
         , v_viewmats
+    #else
+        , wrap_x
     #endif
     );
 

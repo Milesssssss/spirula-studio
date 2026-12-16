@@ -109,7 +109,7 @@ std::unique_ptr<TrackPriors> makeTrackPriors(const std::vector<TrackFile>& track
 struct MetricGpsEvidence {
     bool positions_file = false;
     int telemetry_gps = 0;   // telemetry files with a usable GPS track
-    int telemetry_dji = 0;   // ... of them a DJI djmd track (an Avata or Osmo .OSV)
+    int telemetry_dji = 0;   // ... of them DJI's (djmd or SRT), an altitude on every fix
     int exif_fixes = 0;
     int exif_no_alt = 0;
     int exif_phone = 0;      // ... fixes a phone maker's camera wrote
@@ -238,11 +238,10 @@ RigTable buildRigs(const MatchesDatabase& db, const SfmConfig& cfg, bool verbose
 // The run's sequences the same way (sfm/core/Sequence.h).
 SequenceTable buildSequences(const MatchesDatabase& db, const SfmConfig& cfg, bool verbose);
 
-// The passes that run after the mapper: merge, audit, grow, prune, reseed.
+// The final shared, per-image and rig refinement passes, as configured.
 std::vector<Reconstruction> finishModels(Mapper& mapper,
                                          std::vector<Reconstruction> models,
-                                         const SfmConfig& cfg, bool verbose,
-                                         double& seconds);
+                                         const SfmConfig& cfg, bool verbose);
 
 // What a model's frame means, written beside it as `gauge.txt`. `up` and
 // `scale` are tokens rather than prose ("sensors", "gps", "cameras", "none"):

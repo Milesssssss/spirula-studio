@@ -39,16 +39,10 @@ for A/B testing):
   `atomic_add_f32` is compiled twice by `shaders/spirv_tool.cpp`: the base
   blob uses a CAS-loop emulation (Intel ANV), and a
   `.atomicadd`-suffixed blob uses native `OpAtomicFAddEXT`; the pipeline
-  layer picks per device at module load (no in-shader branch). Unlike
-  VkSplat, both variants are always built. In Windows builds the CAS-loop
-  blob has a second shape behind the spec constant `kXchgFloatAdd` (ID 1000,
-  clear of every kernel's own 0..n-1): an add built from two float atomic
-  exchanges. Its float atomics are in the module whether the constant takes
-  them or not, so every device loading a CAS-loop blob there enables
-  `shaderBufferFloat32Atomics` where it has it; elsewhere the path is not
-  compiled, since SPIRV-Cross emits it as `atomic_float`, which MSL lacks
-  before 3.0. The pipeline layer sets the constant only on AMD's Windows
-  driver without native fp32 add (`amd_windows_emulated_fadd`,
+  layer picks a blob at pipeline creation. Windows builds add a separate
+  `.xchg` blob that implements add with two float atomic exchanges. The
+  device enables `shaderBufferFloat32Atomics` for that variant on AMD's
+  Windows driver without native fp32 add (`amd_windows_emulated_fadd`,
   `VulkanContext.cpp`); such a device without the exchange either is what
   still reports `backend::DeviceIssue::AmdWindowsFloatAtomics`. That driver drops the
   index of an indexed float pointer once it is reinterpreted as `uint*`
@@ -62,6 +56,8 @@ for A/B testing):
   compiler in amdvlk64.dll, and the gindex_t loads index before they cast,
   the shape the float CAS was miscompiled in.
   On an RDNA4 R9700 (driver 26.10.44) the plain CAS blobs run correctly.
+  Where native add exists, the entries in `FloatAddChoice.cpp` keep both
+  blobs and choose per launch from measured GPU time (docs/backends.md).
 - `shaderInt64` — 64-bit sort keys, morton codes, large-buffer indexing.
   Entries in an int64_compat-including source get a `.noint64` variant
   compiled with `-DSS_EMULATE_INT64` (`backend/vulkan/shaders/int64_compat.slang`),
@@ -231,19 +227,17 @@ only the ten compiled (model, tier) pairs, with the rest falling through
 to the nearest compiled tier. Launchers reject an uncompiled pair up front
 (`vkk::cam_dist_spec`), so the fallthrough is never reached.
 
-**`kDistortion` is declared LAST in every module, and its value appended last
-in every `SpecList`.** Spec-constant IDs are assigned by declaration order
-within a module and the host passes `SpecList` by index, so a constant
-inserted mid-module silently renumbers every axis after it (the class of bug
-the densify copy kernel hit — see "Spec IDs follow declaration order" below).
+Spec-constant IDs are assigned by declaration order within a module and the
+host passes `SpecList` by index. Append new axes to keep the existing IDs.
 The resulting IDs: warp / background_sv 0; background_sh / pixel_wise_{render,train} /
-meshing_raster / visualizer 1; rasterize_moments 3; rasterize_fwd 5;
-projection_fwd 6; rasterize_bwd 7; projection_bwd 7; projection_qgrad 9;
+meshing_raster / visualizer 1; rasterize_moments 3; rasterize_fwd 7;
+projection_fwd 6; rasterize_bwd 9; projection_bwd 7; projection_qgrad 9;
 fpbo 12 (13 axes, still under `SpecList::kMax` = 16).
 
-The one axis declared after `kDistortion` is warp's `kFromSource` (ID 1),
-which selects the source-camera projection in the wide warps: it trails so the
-launches that never re-distort keep passing their one-element `SpecList`.
+Warp appends `kFromSource` (ID 1) for wide warps that use the source-camera
+projection. Forward and backward 2D rasterization append `kWrapX` (IDs 8 and
+10), the horizontal panorama period in pixels. A zero period lets pipeline
+creation fold away the seam adjustment for other cameras.
 
 ### The colour row (`kShDegree`, `kSbLobes`)
 
@@ -401,7 +395,10 @@ every pipeline in it fails to create. So `(int*)(float* addr)` is out
 `(float3*)(float* p)`. `float3*` is worse than the cast: `packed_float3`
 pointer arithmetic hits the same bug with the pointer's own `ulong`, so
 `background_sh.slang` addresses SH coefficients as flat `float*` and calls
-the `float*` overloads.
+the `float*` overloads. The cast is kept on the address when the pointer is a
+function parameter, so macOS builds compile `atomic_add_f32`'s CAS loop
+`[noinline]` (`SS_CAS_FLOAT_ADD_CALL`; SPIRV-Cross still inlines it in MSL).
+The float-add selector loads those CAS blobs on Apple GPUs too.
 
 Beyond those, MoltenVK compiles every shader with Metal fast-math unless
 told not to. `VulkanContext::init()` turns it off through
@@ -553,8 +550,8 @@ the engine level.
   visualizer — frustum geometry, LBVH build (morton keys over
   `backend::sort_pairs<int64,int32>` bits 0..63, Karras internal nodes,
   bottom-up AABBs), depth min/max, the annotate/colormap/overlay blit, the
-  thumbnail capture, and both entry points (`engine_blit_view` cached path +
-  legacy `blit_train_cameras_tensor`). Portability substitutions: float
+  thumbnail capture, and the `engine_blit_view` entry point. Portability
+  substitutions: float
   atomicMin/Max as InterlockedMin/Max over an ORDER-PRESERVING u32 mapping
   (exact; tree AABBs unmapped by a small pass, min_max decoded by the
   consumer), the 8x4 warp-ballot gray fit as a groupshared serial reduction

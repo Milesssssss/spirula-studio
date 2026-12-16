@@ -98,13 +98,13 @@ struct RelocLasParams {
         nq_opacities_packed, nq_dc_packed;
     uint64_t nq_means_bounds, nq_quats_bounds, nq_scales_bounds,
         nq_opacities_bounds, nq_dc_bounds;
-    uint64_t accum, bias_steps, visit_counters, max_weight, projective_state, projective_information;
+    uint64_t accum, export_score, bias_steps, visit_counters, max_weight, projective_state, projective_information;
     float split_opacity_k;
     uint32_t cur_num_splats, num_new_splats, num_sh;
     uint32_t has_dst, has_g1, has_fp32_sh, has_accum, has_bias_steps, non_sh,
-        sh_bounds_per_splat, wgs_per_row, has_visit, has_max_weight, has_projective_state;
+        sh_bounds_per_splat, wgs_per_row, has_visit, has_max_weight, has_projective_state, has_export_score;
 };
-static_assert(sizeof(RelocLasParams) == 38 * 8 + 16 * 4,
+static_assert(sizeof(RelocLasParams) == 39 * 8 + 16 * 4,
               "params layout must match the slang struct");
 
 // Mirror AccumFinalizeParams / ScoreGatherParams / ScoreClipParams.
@@ -557,7 +557,7 @@ static void launch_relocate_las(
     DeviceVector<float3>& g2_means, DeviceVector<float4>& g2_quats,
     DeviceVector<float3>& g2_scales, DeviceVector<float>& g2_opacs,
     DeviceVector<float3>& g2_features_dc, DeviceVector<float3>& g2_features_sh,
-    DeviceVector<float2>& densify_accum_buffer,
+    DeviceVector<float2>& densify_accum_buffer, DeviceVector<float2>& export_score,
     DeviceVector<int32_t>& bias_correction_steps,
     DeviceVector<uint32_t>& visit_counters, DeviceVector<float>& max_weight,
     int sh_optim_bits, int num_sh, DeviceVector<float4>& sh_quant_bounds,
@@ -580,6 +580,8 @@ static void launch_relocate_las(
                                   sh_optim_bits);
     p.non_sh = fill_non_sh(p, non_sh);
     p.accum = vkk::or_fallback(densify_accum_buffer.data_ptr());
+    p.export_score = vkk::or_fallback(export_score.data_ptr());
+    p.has_export_score = export_score.data_ptr() ? 1u : 0u;
     p.bias_steps = vkk::or_fallback(bias_correction_steps.data_ptr());
     p.split_opacity_k = split_opacity_k;
     p.cur_num_splats = (uint32_t)cur_num_splats;
@@ -614,6 +616,7 @@ int64_t relocate_splats_with_long_axis_split_tensor(
     DeviceVector<float3> g2_means, DeviceVector<float4> g2_quats, DeviceVector<float3> g2_scales, DeviceVector<float> g2_opacs, DeviceVector<float3> g2_features_dc, DeviceVector<float3> g2_features_sh,
     DeviceVector<float2> densify_accum_buffer,
     DeviceVector<float2> sample_weights,
+    DeviceVector<float2> export_score,
     DeviceVector<int32_t> bias_correction_steps,
     DeviceVector<uint32_t> visit_counters,
     uint32_t dead_after_steps,
@@ -699,7 +702,7 @@ int64_t relocate_splats_with_long_axis_split_tensor(
                         g1_quats, g1_scales, g1_opacs, g1_features_dc,
                         g1_features_sh, g2_means, g2_quats, g2_scales,
                         g2_opacs, g2_features_dc, g2_features_sh,
-                        densify_accum_buffer, bias_correction_steps,
+                        densify_accum_buffer, export_score, bias_correction_steps,
                         visit_counters, max_weight, sh_optim_bits, num_sh,
                         sh_quant_bounds, sh_bounds_per_splat, non_sh, projective_state, projective_information);
 
@@ -720,6 +723,7 @@ int64_t add_splats_with_long_axis_split_tensor(
     DeviceVector<float3> g2_means, DeviceVector<float4> g2_quats, DeviceVector<float3> g2_scales, DeviceVector<float> g2_opacs, DeviceVector<float3> g2_features_dc, DeviceVector<float3> g2_features_sh,
     DeviceVector<float2> densify_accum_buffer,
     DeviceVector<float2> sample_weights,
+    DeviceVector<float2> export_score,
     DeviceVector<float> oversize_accum,
     float oversize_blend,
     DeviceVector<int32_t> bias_correction_steps,
@@ -763,7 +767,7 @@ int64_t add_splats_with_long_axis_split_tensor(
                         features_dc, features_sh, g1_means, g1_quats,
                         g1_scales, g1_opacs, g1_features_dc, g1_features_sh,
                         g2_means, g2_quats, g2_scales, g2_opacs,
-                        g2_features_dc, g2_features_sh, densify_accum_buffer,
+                        g2_features_dc, g2_features_sh, densify_accum_buffer, export_score,
                         bias_correction_steps, visit_counters, max_weight,
                         sh_optim_bits, num_sh, sh_quant_bounds,
                         sh_bounds_per_splat, non_sh, projective_state, projective_information);
@@ -786,24 +790,21 @@ int batch_quantile_positive_radix_select(const float* d_x, int B, int N,
                                          backend::Stream stream);
 
 void normalize_clip_map_inplace_tensor(
-    TorchTensorView data,
+    const DeviceTensor3D<float>& data,
     bool normalize_median,
     float clip_quantile,
     float power,
-    TorchTensorView fit
+    const DeviceTensor3D<float>& fit
 ) {
     const bool do_clip = (clip_quantile > 0.0f && clip_quantile < 1.0f);
-    const uint64_t fit_ptr = std::get<0>(fit);
+    const uint64_t fit_ptr = (uint64_t)fit.data_ptr();
     if (!normalize_median && !do_clip && power == 1.0f && !fit_ptr) return;
-    float* ptr = (float*)std::get<0>(data);
+    float* ptr = data.data_ptr();
     if (ptr == nullptr) return;
-    const auto& shape = std::get<2>(data);
-    if (shape.empty()) return;
-    int64_t total = 1;
-    for (size_t i = 0; i < shape.size(); i++) total *= shape[i];
-    if (shape[0] <= 0 || total <= 0) return;
-    const int B = (int)shape[0];
-    const int N = (int)(total / shape[0]);
+    const int64_t total = data.numel();
+    if (data.size<0>() <= 0 || total <= 0) return;
+    const int B = (int)data.size<0>();
+    const int N = (int)(total / data.size<0>());
 
     float* norm = DevicePool::global().acquire<float>(PoolSlot::DensifyMapNorm,
                                                       2 * (size_t)B);
@@ -866,7 +867,7 @@ void visit_camera_stats_tensor(int64_t n_isect, int64_t num_splats,
                                int num_cameras, bool packed,
                                DeviceVector<int32_t> camera_ids,
                                DeviceVector<int32_t> gaussian_ids,
-                               DeviceTensorFloatND v_screen, int row_stride,
+                               DeviceTensorFloat2D v_screen, int row_stride,
                                int opac_offset,
                                DeviceVector<uint32_t> visit_counters,
                                DeviceVector<int32_t> cam_map,

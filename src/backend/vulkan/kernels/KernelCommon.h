@@ -27,6 +27,12 @@
 
 namespace vkk {
 
+inline uint32_t f32_spec(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 // A 1D range of `threads` threads folded into a (per_row, rows) workgroup
 // grid: grid dimensions cap at 65535, so long ranges fold into rows and the
 // shader recovers the flat index as
@@ -246,8 +252,8 @@ inline uint32_t distortion_spec(const std::string& distortion) {
 // (256 * 3 * num_sh_buffer). out_stride is never 0 (the shaders divide by
 // it even in the fp32 specialization).
 inline uint32_t resolve_sh_quant(
-    const std::optional<TorchTensorView>& sh_value_packed,
-    const std::optional<TorchTensorView>& sh_value_bounds,
+    const std::optional<DeviceVector<uint8_t>>& sh_value_packed,
+    const std::optional<DeviceVector<float2>>& sh_value_bounds,
     const uint32_t num_sh_buffer, const int sh_value_bits,
     const int64_t sh_bounds_stride, uint64_t* out_packed,
     uint64_t* out_bounds, int64_t* out_stride) {
@@ -264,8 +270,8 @@ inline uint32_t resolve_sh_quant(
             throw std::runtime_error(
                 "projection: sh_value_bits != 32 requires "
                 "sh_value_packed and sh_value_bounds");
-        *out_packed = std::get<0>(sh_value_packed.value());
-        *out_bounds = std::get<0>(sh_value_bounds.value());
+        *out_packed = (uint64_t)sh_value_packed->data_ptr();
+        *out_bounds = (uint64_t)sh_value_bounds->data_ptr();
     }
     // Passed through raw: 0 means the FPBO layout, which the shaders resolve
     // with sh_quant_addr_w (docs/notes/sh-quant-layout.md).

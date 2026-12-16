@@ -4,10 +4,6 @@
 
 #define _KERNEL_CUH_INC
 
-#ifndef NO_TORCH
-#define NO_TORCH
-#endif
-
 
 // Modified from https://github.com/nerfstudio-project/gsplat/blob/main/gsplat/cuda/csrc/RasterizeToPixels3DGSFwd.cu
 
@@ -87,6 +83,9 @@ __global__ void rasterize_to_pixels_fwd_kernel(
     float * render_median, // [I, image_height, image_width, 1], optional
     const SplatScoreRender score,
     const float kernel_cut  // Primitive3DGS::kernel_vis; the 2D path only
+#if !IS_EVAL3D
+    , const float wrap_x    // > 0: x repeats every wrap_x pixels (an equirect panorama)
+#endif
 ) {
     auto block = cg::this_thread_block();
     uint32_t tid = threadIdx.x;  // 0 .. TILE_AREA-1, one per pixel
@@ -225,6 +224,10 @@ __global__ void rasterize_to_pixels_fwd_kernel(
             // 2D splatting: the fragment is just the screen data, so load it
             // (cheap) and cull from its own conic / opacity.
             splat_batch[tid].load(splat_wbuffer, splat_sbuffer, wi, g);
+            // Across the seam: the copy of the splat nearest this micro-tile.
+            if (wrap_x > 0.0f)
+                splat_batch[tid].xy.x += wrap_x *
+                    rintf((mt_bx0 + 0.5f * TILE_SIZE_X - splat_batch[tid].xy.x) / wrap_x);
             const typename SplatPrimitive::FragmentFwd& sp = splat_batch[tid];
             if (sp.opac > ALPHA_THRESHOLD) {
                 float kk = 0.5f / kernel_reach(sp.opac, kernel_cut);
@@ -403,6 +406,9 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
     float *__restrict__ render_median, // [I, image_height, image_width, 1], optional
     const SplatScoreRender score,
     const float kernel_cut  // Primitive3DGS::kernel_vis; the 2D path only
+#if !IS_EVAL3D
+    , const float wrap_x    // > 0: x repeats every wrap_x pixels (an equirect panorama)
+#endif
 ) {
     // One block per micro-tile. The macro tile spans 1 << macro_log2 micro
     // tiles per axis, so the grid is the macro-tile grid scaled up by that.
@@ -433,6 +439,9 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
         render_distortions,
         render_median,
         score, kernel_cut
+    #if !IS_EVAL3D
+        , wrap_x
+    #endif
     );
 }
 

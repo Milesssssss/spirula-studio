@@ -20,6 +20,9 @@
 
 [SpecializationConstant]
 const int kValueQuant = 0;
+// Bit 0: 16-bit values; bit 1: per-grid 64-bit bases (bg_widen).
+#define kVq ((kValueQuant & 1) != 0)
+#define kWide ((kValueQuant & 2) != 0)
 [SpecializationConstant]
 const int kPatched = 0;
 [SpecializationConstant]
@@ -139,7 +142,7 @@ void bilagrid_ppisp_sample_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     ColorPPISPParams cp = {float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f)};
     [ForceUnroll]
     for (int ci = 0; ci < 9; ci++)
-        _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
+        _bp_set_param(exposure, cp, ci, bg_trilerp(kVq, r, c, ci));
 
     float3 rgb = _bp_transform(float3(sr, sg, sb), exposure, cp);
     p.out_or_vout[3 * g_off + 0] = bg_finite(rgb.x) ? rgb.x : 0.5f;
@@ -185,7 +188,7 @@ void bilagrid_ppisp_sample_bwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     ColorPPISPParams cp = {float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f)};
     [ForceUnroll]
     for (int ci = 0; ci < 9; ci++)
-        _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
+        _bp_set_param(exposure, cp, ci, bg_trilerp(kVq, r, c, ci));
 
     float3 v_out = float3(p.out_or_vout[3 * g_off + 0],
                           p.out_or_vout[3 * g_off + 1],
@@ -213,7 +216,7 @@ void bilagrid_ppisp_sample_bwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         float trilerp = 0.0f;
         [ForceUnroll]
         for (int ci = 0; ci < 9; ci++)
-            trilerp += bg_read(kValueQuant != 0, r, c.o[corner] + ci) *
+            trilerp += bg_read(kVq, r, c.o[corner] + ci) *
                        _bp_get_param(v_e, v_cp, ci);
         if (kCoordsGrad != 0) {
             float wx = (corner & 1) != 0 ? c.fx : 1.0f - c.fx;
@@ -301,13 +304,14 @@ void bilagrid_ppisp_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float z = gz * float(p.L - 1);
 
     int base = g_id * p.L * p.H * p.W * 9;
+    bg_widen(kVq, kWide, r, base, g_id, p.L * p.H * p.W * 9);
     BgCells c = bg_cells_uniform(base, p.L, p.H, p.W, 9, x, y, z);
 
     float exposure = 0.0f;
     ColorPPISPParams cp = {float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f)};
     [ForceUnroll]
     for (int ci = 0; ci < 9; ci++)
-        _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
+        _bp_set_param(exposure, cp, ci, bg_trilerp(kVq, r, c, ci));
 
     float3 rgb = _bp_transform(float3(sr, sg, sb), exposure, cp);
     float3 out_rgb = float3(bg_finite(rgb.x) ? rgb.x : 0.5f,
@@ -381,6 +385,7 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
     int base_yi = (int(bid.y) * kBgV1BlockY) / p.mult_y - 1;
     int base_zi = zi - 1;
     BgReader r = {p.fp32, p.q16, p.vbounds};
+    bg_widen(kVq, kWide, r, corner_base, g_id, p.L * p.H * p.W * kBpChans);
 
     for (int local = int(ltid); local < kBpCells; local += 64) {
         int lx = local % kBpFootX;
@@ -392,7 +397,7 @@ void bilagrid_ppisp_bwd_v1_grid(uint3 bid: SV_GroupID, uint ltid: SV_GroupThread
         int g_off = corner_base + ((gzc * p.H + gyc) * p.W + gxc) * kBpChans;
         for (int ci = 0; ci < kBpChans; ci++)
             _bp_shmem[_bp_sh_idx(lz, ly, lx, ci)] =
-                bg_read(kValueQuant != 0, r, g_off + ci);
+                bg_read(kVq, r, g_off + ci);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -594,6 +599,7 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float z = gz * float(p.L - 1);
 
     int base = g_id * p.L * p.H * p.W * 9;
+    bg_widen(kVq, kWide, r, base, g_id, p.L * p.H * p.W * 9);
     BgCells c = bg_cells_uniform(base, p.L, p.H, p.W, 9, x, y, z);
 
     float exposure = 0.0f;
@@ -602,14 +608,14 @@ void bilagrid_ppisp_bwd_v1_rgb(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     float c0_p[9], c1_p[9];
     [ForceUnroll]
     for (int ci = 0; ci < 9; ci++) {
-        float c00 = bg_read(kValueQuant != 0, r, c.o[0] + ci) * (1.0f - c.fx) +
-                    bg_read(kValueQuant != 0, r, c.o[1] + ci) * c.fx;
-        float c01 = bg_read(kValueQuant != 0, r, c.o[2] + ci) * (1.0f - c.fx) +
-                    bg_read(kValueQuant != 0, r, c.o[3] + ci) * c.fx;
-        float c10 = bg_read(kValueQuant != 0, r, c.o[4] + ci) * (1.0f - c.fx) +
-                    bg_read(kValueQuant != 0, r, c.o[5] + ci) * c.fx;
-        float c11 = bg_read(kValueQuant != 0, r, c.o[6] + ci) * (1.0f - c.fx) +
-                    bg_read(kValueQuant != 0, r, c.o[7] + ci) * c.fx;
+        float c00 = bg_read(kVq, r, c.o[0] + ci) * (1.0f - c.fx) +
+                    bg_read(kVq, r, c.o[1] + ci) * c.fx;
+        float c01 = bg_read(kVq, r, c.o[2] + ci) * (1.0f - c.fx) +
+                    bg_read(kVq, r, c.o[3] + ci) * c.fx;
+        float c10 = bg_read(kVq, r, c.o[4] + ci) * (1.0f - c.fx) +
+                    bg_read(kVq, r, c.o[5] + ci) * c.fx;
+        float c11 = bg_read(kVq, r, c.o[6] + ci) * (1.0f - c.fx) +
+                    bg_read(kVq, r, c.o[7] + ci) * c.fx;
         c0_p[ci] = c00 * (1.0f - c.fy) + c01 * c.fy;
         c1_p[ci] = c10 * (1.0f - c.fy) + c11 * c.fy;
         _bp_set_param(exposure, cp, ci, c0_p[ci] * (1.0f - c.fz) + c1_p[ci] * c.fz);
@@ -694,13 +700,14 @@ void bilagrid_ppisp_bwd_tile(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     BgReader r = {p.fp32, p.q16, p.vbounds};
 
     // Preload the tile's grid cells (<= 72 cells) once into _bpt_grid.
-    const int r_base = g_id * p.L * p.H * p.W * kBpChans;
+    int r_base = g_id * p.L * p.H * p.W * kBpChans;
+    bg_widen(kVq, kWide, r, r_base, g_id, p.L * p.H * p.W * kBpChans);
     const int n_grid = npx * npy * p.L * kBpChans;
     for (int i = int(tid); i < n_grid; i += 256) {
         int ci = i % kBpChans, cell = i / kBpChans;
         int l = cell % p.L, pos = cell / p.L;
         int xi = bx + pos % npx, yi = by + pos / npx;
-        _bpt_grid[i] = bg_read(kValueQuant != 0, r,
+        _bpt_grid[i] = bg_read(kVq, r,
                                r_base + ((l * p.H + yi) * p.W + xi) * kBpChans + ci);
     }
     if (tid < uint(kBptTile)) {
@@ -988,6 +995,7 @@ void bilagrid_ppisp_bwd_v2(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     // v1's split (reads g_id, writes ni). With grid_indices these differ and
     // the grad buffer is only [C_batch, ...], so scattering to g_id is OOB.
     int base = g_id * p.L * p.H * p.W * 9;
+    bg_widen(kVq, kWide, r, base, g_id, p.L * p.H * p.W * 9);
     int out_base = ni * p.L * p.H * p.W * 9;
     BgCells c = bg_cells_uniform(base, p.L, p.H, p.W, 9, x, y, z);
     float w8[8];
@@ -997,7 +1005,7 @@ void bilagrid_ppisp_bwd_v2(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
     ColorPPISPParams cp = {float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f), float2(0.0f, 0.0f)};
     [ForceUnroll]
     for (int ci = 0; ci < 9; ci++)
-        _bp_set_param(exposure, cp, ci, bg_trilerp(kValueQuant != 0, r, c, ci));
+        _bp_set_param(exposure, cp, ci, bg_trilerp(kVq, r, c, ci));
 
     float3 v_rgb;
     float v_e;
@@ -1015,7 +1023,7 @@ void bilagrid_ppisp_bwd_v2(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         [ForceUnroll]
         for (int ci = 0; ci < 9; ci++) {
             float gw = _bp_get_param(v_e, v_cp, ci);
-            trilerp += bg_read(kValueQuant != 0, r, c.o[corner] + ci) * gw;
+            trilerp += bg_read(kVq, r, c.o[corner] + ci) * gw;
             float aa = w8[corner] * gw;
             if (aa != 0.0f && bg_finite(aa))
                 atomic_add_f32(&p.v_bilagrid[wbase + ci], aa);

@@ -4,6 +4,7 @@
 #include "engine/EngineCommon.h"
 #include "engine/EngineInternal.h"
 #include "engine/EngineState.h"
+#include "core/HardwareThreads.h"
 #include "core/HostMemory.h"
 
 #include <algorithm>
@@ -13,21 +14,21 @@
 
 void set_data_3dgs(
     int64_t num_splats,
-    TorchTensorView means,
-    TorchTensorView quats,
-    TorchTensorView scales,
-    TorchTensorView opacities,
-    TorchTensorView features_dc,
-    TorchTensorView features_sh,
+    BufferView<2> means,
+    BufferView<2> quats,
+    BufferView<2> scales,
+    BufferView<2> opacities,
+    BufferView<2> features_dc,
+    BufferView<3> features_sh,
     int sb_lobes
 ) {
     ++engine().stochastic.revision;
-    int64_t max_num_splats = std::get<2>(means)[0];
-    if (std::get<2>(quats)[0] != max_num_splats ||
-        std::get<2>(scales)[0] != max_num_splats ||
-        std::get<2>(opacities)[0] != max_num_splats ||
-        std::get<2>(features_dc)[0] != max_num_splats ||
-        std::get<2>(features_sh)[0] != max_num_splats)
+    int64_t max_num_splats = means.shape[0];
+    if (quats.shape[0] != max_num_splats ||
+        scales.shape[0] != max_num_splats ||
+        opacities.shape[0] != max_num_splats ||
+        features_dc.shape[0] != max_num_splats ||
+        features_sh.shape[0] != max_num_splats)
         throw std::runtime_error("setData3DGS: max_num_splats mismatch across splat tensors");
     if (max_num_splats < num_splats)
         throw std::runtime_error("setData3DGS: tensor size smaller than num_splats");
@@ -36,8 +37,7 @@ void set_data_3dgs(
     engine().max_num_splats = max_num_splats;
     DevicePool::global().set_splat_counts(engine().cur_num_splats, engine().max_num_splats);
 
-    auto sh_shape = std::get<2>(features_sh);
-    engine().num_sh = (sh_shape.size() >= 2) ? (int)sh_shape[1] : 0;
+    engine().num_sh = (int)features_sh.shape[1];
     if (sb_lobes < 0 || 2 * sb_lobes > engine().num_sh)
         throw std::runtime_error("setData3DGS: a features_sh row of " +
                                  std::to_string(engine().num_sh) +
@@ -55,7 +55,7 @@ void set_data_3dgs(
     engine().world.features_dc = _hv_to_dv<float3>(PoolSlot::WorldFeaturesDc, features_dc);
     engine().world.features_sh = _hv_to_dt2d<float3>(PoolSlot::WorldFeaturesSh, features_sh);
     engine().world.features_sh_seeded = false;
-    if (const float* h = (const float*)std::get<0>(features_sh);
+    if (const float* h = (const float*)features_sh.data;
         h && !backend::is_device_pointer(h)) {
         const int64_t n = max_num_splats * 3 * (int64_t)engine().num_sh;
         for (int64_t i = 0; i < n && !engine().world.features_sh_seeded; i++)
@@ -66,26 +66,19 @@ void set_data_3dgs(
 }
 
 
-void engine_set_region(TorchTensorView program, TorchTensorView field_bvh,
-                       TorchTensorView field_seeds, TorchTensorView camera_bvh,
-                       TorchTensorView camera_seeds, TorchTensorView pattern,
+void engine_set_region(BufferView<2> program, BufferView<2> field_bvh,
+                       BufferView<2> field_seeds, BufferView<2> camera_bvh,
+                       BufferView<2> camera_seeds, BufferView<2> pattern,
                        float outside_weight, float outside_opacity_decay) {
     auto& r = engine().region;
     r = EngineState::Region{};
-    if (std::get<0>(program) == 0) return;
-    // [n, 6, 4] floats arrive as float4 rows.
-    auto as_float4 = [](TorchTensorView tv) {
-        if (std::get<0>(tv) == 0) return tv;
-        int64_t n = 1;
-        for (int64_t d : std::get<2>(tv)) n *= d;
-        return TorchTensorView(std::get<0>(tv), 4, {n / 4, 4});
-    };
-    r.program = _hv_to_dv<float4>(PoolSlot::EngRegionProgram, as_float4(program));
-    r.field_bvh = _hv_to_dv<float4>(PoolSlot::EngRegionFieldBvh, as_float4(field_bvh));
-    r.field_seeds = _hv_to_dv<float4>(PoolSlot::EngRegionFieldSeeds, as_float4(field_seeds));
-    r.camera_bvh = _hv_to_dv<float4>(PoolSlot::EngRegionCameraBvh, as_float4(camera_bvh));
-    r.camera_seeds = _hv_to_dv<float4>(PoolSlot::EngRegionCameraSeeds, as_float4(camera_seeds));
-    r.pattern = _hv_to_dv<float4>(PoolSlot::EngRegionPattern, as_float4(pattern));
+    if (program.data == nullptr) return;
+    r.program = _hv_to_dv<float4>(PoolSlot::EngRegionProgram, program);
+    r.field_bvh = _hv_to_dv<float4>(PoolSlot::EngRegionFieldBvh, field_bvh);
+    r.field_seeds = _hv_to_dv<float4>(PoolSlot::EngRegionFieldSeeds, field_seeds);
+    r.camera_bvh = _hv_to_dv<float4>(PoolSlot::EngRegionCameraBvh, camera_bvh);
+    r.camera_seeds = _hv_to_dv<float4>(PoolSlot::EngRegionCameraSeeds, camera_seeds);
+    r.pattern = _hv_to_dv<float4>(PoolSlot::EngRegionPattern, pattern);
     r.outside = outside_weight;
     r.opacity_decay = outside_opacity_decay;
 }
@@ -95,9 +88,9 @@ void set_camera_params(
     int height,
     std::string camera_model,
     std::string distortion,
-    TorchTensorView viewmats,
-    TorchTensorView intrins,
-    TorchTensorView dist_coeffs
+    BufferView<3> viewmats,
+    BufferView<2> intrins,
+    BufferView<2> dist_coeffs
 ) {
     engine().camera.width = width;
     engine().camera.height = height;
@@ -105,26 +98,14 @@ void set_camera_params(
     engine().camera.model_str = camera_model;
     engine().camera.distortion = cdt(distortion);
     engine().camera.distortion_str = distortion;
-    engine().camera.num = std::get<2>(viewmats)[0];
+    engine().camera.num = viewmats.shape[0];
 
-    if (std::get<2>(intrins)[0] != engine().camera.num ||
-        std::get<2>(dist_coeffs)[0] != engine().camera.num)
+    if (intrins.shape[0] != engine().camera.num ||
+        dist_coeffs.shape[0] != engine().camera.num)
         throw std::runtime_error("setCameraParams: num_cameras mismatch");
 
-    // viewmats: PyTorch shape [C, 4, 4] -> treat as DeviceTensor2D<float4> [C, 4]
-    int64_t C = std::get<2>(viewmats)[0];
-    {
-        uint64_t src_ptr = std::get<0>(viewmats);
-        float4* ptr;
-        if (_is_device_ptr((void*)src_ptr)) {
-            ptr = (float4*)src_ptr;
-        } else {
-            ptr = DevicePool::global().acquire<float4>(PoolSlot::CamViewmats, (size_t)(C * 4));
-            backend::memcpy_sync(ptr, (void*)src_ptr, C * 4 * sizeof(float4), backend::MemcpyKind::HostToDevice);
-        }
-        TorchTensorView dv_tv((uint64_t)ptr, 4, {C, 4LL, 4LL});
-        engine().camera.viewmats = DeviceTensor2D<float4>(dv_tv);
-    }
+    // [C, 4, 4] floats are [C, 4] float4 rows.
+    engine().camera.viewmats = _hv_to_dt2d<float4>(PoolSlot::CamViewmats, viewmats);
     engine().camera.intrins     = _hv_to_dv<float4>(PoolSlot::CamIntrins, intrins);
     engine().camera.dist_coeffs = _hv_to_dt2d<float>(PoolSlot::CamDistCoeffs, dist_coeffs);
 }
@@ -163,13 +144,6 @@ void _engine_gt_sync_all() {
 }
 
 #ifndef SS_BACKEND_VULKAN
-static size_t _tv_numel(const TorchTensorView& tv) {
-    if (std::get<0>(tv) == 0) return 0;
-    size_t n = 1;
-    for (int64_t d : std::get<2>(tv)) n *= (size_t)d;
-    return n;
-}
-
 static void _parallel_memcpy(void* dst, const void* src, size_t n) {
     if (n == 0) return;
     constexpr size_t kChunk = size_t(1) << 20;
@@ -178,7 +152,9 @@ static void _parallel_memcpy(void* dst, const void* src, size_t n) {
         return;
     }
     const int64_t chunks = (int64_t)((n + kChunk - 1) / kChunk);
-#pragma omp parallel for schedule(static) num_threads(8)
+    const int threads = std::min(8, spirula::omp_threads());
+    (void)threads;
+#pragma omp parallel for schedule(static) num_threads(threads)
     for (int64_t c = 0; c < chunks; ++c) {
         const size_t off = (size_t)c * kChunk;
         const size_t len = std::min(kChunk, n - off);
@@ -190,8 +166,8 @@ static void _parallel_memcpy(void* dst, const void* src, size_t n) {
 // Stage host uint8 GT RGB and/or mask through a persistent pinned buffer on a
 // non-blocking copy stream so DMA overlaps with prior backward and next forward.
 static bool _try_upload_gt_async(
-    const TorchTensorView& gt_rgb,
-    const TorchTensorView& gt_alpha,
+    const BufferView<4>& gt_rgb,
+    const BufferView<4>& gt_alpha,
     bool rgb_u8_host,
     bool alpha_u8_host
 ) {
@@ -200,8 +176,8 @@ static bool _try_upload_gt_async(
     return false;
 #else
     if (!rgb_u8_host && !alpha_u8_host) return false;
-    const size_t alpha_n = alpha_u8_host ? _tv_numel(gt_alpha) : 0;
-    const size_t rgb_n = rgb_u8_host ? _tv_numel(gt_rgb) : 0;
+    const size_t alpha_n = alpha_u8_host ? (size_t)gt_alpha.numel() : 0;
+    const size_t rgb_n = rgb_u8_host ? (size_t)gt_rgb.numel() : 0;
     const size_t alpha_aligned = (alpha_n + 63) & ~size_t(63);
     const size_t need = alpha_aligned + rgb_n;
     if (need == 0 || need > (size_t(256) << 20)) return false;
@@ -229,17 +205,17 @@ static bool _try_upload_gt_async(
         u.gt_consumed = backend::event_create(false);
     }
 
-    if (alpha_n > 0) _parallel_memcpy(u.pinned, (const void*)std::get<0>(gt_alpha), alpha_n);
-    if (rgb_n > 0) _parallel_memcpy(u.pinned + alpha_aligned, (const void*)std::get<0>(gt_rgb), rgb_n);
+    if (alpha_n > 0) _parallel_memcpy(u.pinned, gt_alpha.data, alpha_n);
+    if (rgb_n > 0) _parallel_memcpy(u.pinned + alpha_aligned, gt_rgb.data, rgb_n);
 
     if (u.has_consumed) backend::stream_wait_event(u.h2d_stream, u.gt_consumed);
     if (alpha_n > 0) {
-        const auto& s = std::get<2>(gt_alpha);
+        const auto& s = gt_alpha.shape;
         uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtAlpha, alpha_n);
         backend::memcpy_async(dst, u.pinned, alpha_n, backend::MemcpyKind::HostToDevice, u.h2d_stream);
         backend::event_record(u.alpha_ready, u.h2d_stream);
         u.alpha_pending = true;
-        engine().gt.alpha = DeviceTensor3D<uint8_t>(TorchTensorView((uint64_t)dst, 1, {s[0], s[1], s[2], 1}));
+        engine().gt.alpha = DeviceTensor3D<uint8_t>(BufferView<4>(dst, 1, {s[0], s[1], s[2], 1}));
     }
     if (rgb_n > 0) {
         uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, rgb_n);
@@ -247,7 +223,9 @@ static bool _try_upload_gt_async(
                               backend::MemcpyKind::HostToDevice, u.h2d_stream);
         backend::event_record(u.rgb_ready, u.h2d_stream);
         u.rgb_pending = true;
-        engine().gt.rgb = TorchTensorView((uint64_t)dst, 1, std::get<2>(gt_rgb));
+        BufferView<4> dev_rgb = gt_rgb;
+        dev_rgb.data = dst;
+        engine().gt.rgb = dev_rgb;
     }
     u.stage_busy = true;
     u.stage_has_rgb = (rgb_n > 0);
@@ -258,31 +236,29 @@ static bool _try_upload_gt_async(
 // An 8-bit image the loss can read as it is stays 8-bit on the device, a
 // quarter of the float copy. A device source is copied too: the data
 // manager may reuse its buffer for the next batch while this one trains.
-static TorchTensorView _upload_gt_rgb(const TorchTensorView& src) {
-    const uint64_t ptr = std::get<0>(src);
-    if (ptr == 0) return TorchTensorView();
-    if (std::get<1>(src) != 1 || engine().color_space.image_enabled)
-        return _dt3d_tv(_hv_to_dt3d_gt<float3>(src, PoolSlot::GtRgb, "rgb"));
-    size_t n = 1;
-    for (int64_t d : std::get<2>(src)) n *= (size_t)d;
-    uint8_t* dst = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, n);
-    backend::memcpy_sync(dst, (const void*)ptr, n, backend::MemcpyKind::Auto);
-    return TorchTensorView((uint64_t)dst, 1, std::get<2>(src));
+static BufferView<4> _upload_gt_rgb(const BufferView<4>& src) {
+    if (src.data == nullptr) return {};
+    if (src.elem_size != 1 || engine().color_space.image_enabled)
+        return as_view(_hv_to_dt3d_gt<float3>(src, PoolSlot::GtRgb, "rgb"));
+    BufferView<4> dev = src;
+    dev.data = DevicePool::global().acquire<uint8_t>(PoolSlot::GtRgb, dev.numel());
+    backend::memcpy_sync(dev.data, src.data, dev.bytes(), backend::MemcpyKind::Auto);
+    return dev;
 }
 
 void set_training_data(
-    TorchTensorView gt_rgb,
-    TorchTensorView gt_depth,
-    TorchTensorView gt_normal,
-    TorchTensorView gt_alpha,
+    BufferView<4> gt_rgb,
+    BufferView<4> gt_depth,
+    BufferView<4> gt_normal,
+    BufferView<4> gt_alpha,
     bool input_depth_is_ray_depth
 ) {
     StepTimingScope timing(StepPart::Loading, StepScale::Pixels);
-    const bool rgb_u8_host = std::get<0>(gt_rgb) != 0 && std::get<1>(gt_rgb) == 1 &&
+    const bool rgb_u8_host = gt_rgb.data != nullptr && gt_rgb.elem_size == 1 &&
                              !engine().color_space.image_enabled &&
-                             !_is_device_ptr((const void*)std::get<0>(gt_rgb));
-    const bool alpha_u8_host = std::get<0>(gt_alpha) != 0 && std::get<1>(gt_alpha) == 1 &&
-                               !_is_device_ptr((const void*)std::get<0>(gt_alpha));
+                             !_is_device_ptr(gt_rgb.data);
+    const bool alpha_u8_host = gt_alpha.data != nullptr && gt_alpha.elem_size == 1 &&
+                               !_is_device_ptr(gt_alpha.data);
     const bool async_ok = _try_upload_gt_async(gt_rgb, gt_alpha, rgb_u8_host, alpha_u8_host);
     if (!async_ok || !rgb_u8_host) {
         _engine_gt_wait_rgb();
@@ -295,8 +271,8 @@ void set_training_data(
         _engine_gt_wait_alpha();
         engine().gt.alpha = _hv_to_dt3d<uint8_t>(PoolSlot::GtAlpha, gt_alpha);
     }
-    engine().gt.has_gt    = (std::get<0>(gt_rgb) != 0);
-    engine().gt.has_mask  = (std::get<0>(gt_alpha) != 0);
+    engine().gt.has_gt    = (gt_rgb.data != nullptr);
+    engine().gt.has_mask  = (gt_alpha.data != nullptr);
 
     // Linear (z) depth -> ray depth, in place on the GPU buffer, before the
     // depth bilateral grid / loss consume it. The rasterizer renders ray
@@ -307,8 +283,8 @@ void set_training_data(
         linear_depth_to_ray_depth_inplace(
             engine().camera.model_str,
         engine().camera.distortion_str,
-            _dv_tv(engine().camera.intrins),
-            _dt2d_tv(engine().camera.dist_coeffs),
+            engine().camera.intrins,
+            engine().camera.dist_coeffs,
             engine().camera.width, engine().camera.height,
             engine().gt.depth
         );

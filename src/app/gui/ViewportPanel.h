@@ -107,10 +107,13 @@ public:
         _cam.speed_exp = src._cam.speed_exp;
         _auto_nav_mode = false;
     }
+    // A navigation mode from a shortcut, the way the options row sets it.
+    void set_nav_mode(int mode);
 
     // How large the scene is in the shared frame, for one that was not
     // normalised: panning and flying cover it as they do a normalised one.
     void set_nav_unit(float unit) { _cam.unit = _home.unit = unit > 1e-12f ? unit : 1.0f; }
+    float nav_unit() const { return _cam.unit; }
 
     // The point or triangle count on the control row; off where the owner
     // already shows it.
@@ -162,6 +165,9 @@ public:
     std::string primitive() const;
     // A stochastic render of a still view is still converging.
     bool refining() const { return _refining; }
+    bool render_work_active() const {
+        return (_shot_done && !_shot_inflight) || (_pending && _worker.busy());
+    }
     float view_fov() const { return _fov_deg[_cam_model]; }
     void set_view_lens(int model, float fov_deg);
     // The point under a fraction of the image (0..1 each way), found on the

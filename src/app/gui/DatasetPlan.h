@@ -144,7 +144,8 @@ struct DatasetPlan {
     bool ask() const;
 };
 
-void verify_dense_reuse(DatasetPlan& plan, const std::string& dataset, const std::atomic<bool>& cancel);
+// Inputs' sizes and times checked again when the dense step is reached.
+void verify_dense_reuse(DatasetPlan& plan, const std::string& dataset);
 
 inline bool makes(Act a) { return a == Act::Run || a == Act::Redo; }
 
@@ -195,10 +196,12 @@ std::string describe_changes(const std::vector<FieldChange>& changes);
 // What a runner writes into the record around a step it runs.
 class StepRecorder {
 public:
-    StepRecorder(std::string workspace, const DatasetRecord& rec);
+    StepRecorder(std::string workspace, const DatasetRecord& rec, MaskRecordDraft mask_draft = {});
     // Marks the step started -- an interruption leaves it incomplete -- under
     // a new id that the steps after it are made from.
     void begin(Step s, StepFields fields, std::vector<std::string> made = {});
+    // Also records the drawings, clicks and settings the masks are made from.
+    void begin_masks(const PrepJob& job);
     // Adds to the open step's StepRecord::made: for the model, a stage that
     // finished under its fields (kMade*), which an interrupted run may reuse.
     void note(Step s, const std::string& made);
@@ -207,7 +210,9 @@ public:
     const std::string& id(Step s) const { return _ids[(int)s]; }
 
 private:
+    StepRecord& open(Step s, StepFields fields, std::vector<std::string> made = {});
     std::string _ws;
+    MaskRecordDraft _mask_draft;
     std::string _ids[kNumSteps];
     StepRecord _open[kNumSteps];
 };

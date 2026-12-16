@@ -31,13 +31,75 @@ An E57 laser scan is not read in place: it is written out once as a Nerfstudio
 dataset (below, "E57 laser scans"), which then opens like any other.
 
 Default subdirectory names: `images/`, `masks/`, `depths/`, `normals/`.
-The COLMAP reconstruction directory is auto-detected over
-`{sparse/0, colmap/sparse/0, sparse, colmap, .}` unless `recon_dir` is set.
+For COLMAP, Spirula first tries the immediate children of `sparse/` and
+`colmap/sparse/`, ranked together by registered image count (most first).
+For `images.txt` without a count header, the count is estimated by halving
+the number of nonempty data rows. This can underestimate the count when
+some observation rows are empty. Ties go to the lexicographically first
+relative path. Spirula takes the first folder with both camera and image
+tables. If no ranked child matches, it tries `sparse/0`, `colmap/sparse/0`,
+`sparse`, `colmap`, then the dataset root.
+
+Use `--colmap-recon-dir sparse/0` to limit COLMAP detection to `sparse/0`
+(relative to the dataset root) and normally read it even if a sibling ranks
+higher. If `--seed-pointcloud` resolves to a COLMAP model directory, the
+parser reads that model's camera poses instead. A seed PLY replaces only
+the points.
+
 An image name in `images.txt` / `images.bin` is relative to the image folder,
 as COLMAP writes it; a name relative to the dataset instead
 (`images/frame_000001.png`, which some exporters write) is accepted when that
 is where the file is. Masks, depths and normals are then looked up by the
 name relative to the image folder, as always.
+
+### Nerfstudio per-frame maps
+
+In `transforms.json`, `mask_path`, `depth_file_path` and `normal_file_path`
+override the lookup independently for each frame and map. Use nonempty paths
+relative to the dataset root (the folder containing `transforms.json`), not
+relative to `images/` or the map folders.
+
+```json
+{
+  "camera_model": "PINHOLE", "w": 640, "h": 480,
+  "fl_x": 500, "fl_y": 500, "cx": 320, "cy": 240,
+  "frames": [
+    {
+      "file_path": "images/frame_01.png",
+      "mask_path": "aux/subject.png",
+      "depth_file_path": "aux/z-first.png",
+      "normal_file_path": "aux/normals-first.png",
+      "transform_matrix": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+    },
+    {
+      "file_path": "images/frame_02.png",
+      "transform_matrix": [[1,0,0,1],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+    },
+    {
+      "file_path": "images/frame_03.png",
+      "depth_file_path": "aux/z-third.png",
+      "transform_matrix": [[1,0,0,2],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+    }
+  ]
+}
+```
+
+For an omitted key, Spirula looks in `masks/`, `depths/` or `normals/` by
+the image name relative to `images/` (or relative to the dataset root for
+images elsewhere in the dataset). For example, with these files present:
+
+| Frame | Mask | Depth | Normal |
+|---|---|---|---|
+| `frame_01.png` | `aux/subject.png` | `aux/z-first.png` | `aux/normals-first.png` |
+| `frame_02.png` | `masks/frame_02.png` | `depths/frame_02.png` | `normals/frame_02.png` |
+| `frame_03.png` | `masks/frame_03.png` | `aux/z-third.png` | `normals/frame_03.png` |
+
+An explicit path wins even if a conventional file exists or the named file
+is missing. Omit the key, rather than setting it to an empty string, to use
+conventional lookup. If that lookup finds no file, the frame has no map of
+that type.
+
+### Adding maps to a finished dataset
 
 A finished dataset -- any of the layouts above, a COLMAP model sitting at its
 root included -- is an input like any other on the GUI's dataset screen: its
@@ -49,11 +111,13 @@ trainer's Basic Options shows **Use dataset depth maps** (off by default; on
 sets `depth_supervision_weight` to the preset's value, or 0.05) and **Use
 dataset normal maps** (on by default); unticking zeroes the weight.
 
-Which network makes them is `--model`: MoGe-2 (the default, ~0.4 s an image),
-Metric3D v2, or Marigold v2, whose detail is the finest by a margin and which
-takes seconds an image and an 11 GB install built from 45 GB streamed once
-(`spirula geometry --install marigold-v2`, or the GUI's download button).
-`src/marigold/README.md` has its numbers.
+Which network makes them is `--model`: Spirula geometry (the default, ~0.2 s
+an image, a 156 MB download; it reads fisheye and distorted frames as they are,
+where the others see undistorted or split faces), MoGe-2 (~0.4 s), Metric3D v2,
+or Marigold v2, whose detail is the finest by a margin and which takes seconds an
+image and an 11 GB install built from 45 GB streamed once (`spirula geometry
+--install marigold-v2`, or the GUI's download button). `src/marigold/README.md`
+and `src/ssnet/README.md` have their numbers.
 
 ### Primary GPU and Additional GPUs
 
@@ -117,11 +181,12 @@ same `SS_WORKERS_PER_GPU` fallback, and runs the dataset screen's masking loop
 The GUI records the sources that made a workspace's frames, not just their
 paths. Replacing a video or an imported photo in place, changing the photo
 inventory, or editing a file-backed video LUT invalidates frame reuse.
-Runners check content hashes before planning and verify them again during
-preparation (after transfer for **Move** photo imports, before final frame
-completion otherwise); a same-size, same-timestamp replacement is still a
-change. Existing external-source frames without matching identities also
-need an explicit rebuild. **Keep them, run the rest** cannot bypass this guard:
+Runners compare each file's name, size and modification time before planning
+and again during preparation (after transfer for **Move** photo imports,
+before final frame completion otherwise). They never reread the source, so a
+replacement with the exact same size and timestamp goes unnoticed. Existing
+external-source frames without matching identities also need an explicit
+rebuild. **Keep them, run the rest** cannot bypass this guard:
 confirm **Redo them** on the dataset screen or choose a fresh workspace.
 Dataset images and photographs read in place are already the frames and are
 exempt from this external-source identity check. See
@@ -131,8 +196,10 @@ When `spirula geometry` runs, it reuses a depth or normal map only if the
 map's sibling `<map filename>.geometry-complete` marker matches the request
 and its SHA-256 checksum matches the map. The request binds source image
 content, camera/face planning, model and inference options, colour/exposure,
-and output kind/encoding. Missing or empty maps and stale or damaged marked
-maps are regenerated; depth and normals are checked independently.
+and output kind/encoding. Source images are hashed only when their size or
+modification time changed since the last run (`.spirula-geometry-hashes`).
+Missing or empty maps and stale or damaged marked maps are regenerated; depth
+and normals are checked independently.
 
 **Nonempty outputs without a recognized completion marker are preserved,
 not silently adopted or replaced.** This includes older generated maps.
@@ -153,8 +220,9 @@ geometry tool actually runs. See
 
 A training image's mask comes from up to two places:
 
-- **a mask file** in `masks/`, found by the image's name (`frame.png`,
-  `frame.jpg.png`, `frame_mask.png`), white where the image is kept;
+- **a mask file**, found in `masks/` by the image's name (`frame.png`,
+  `frame.jpg.png`, `frame_mask.png`) or set by Nerfstudio's per-frame
+  [`mask_path`](#nerfstudio-per-frame-maps). White keeps the image;
   `flip_mask` swaps that for files that paint what to remove;
 - **the image's own alpha channel**, for an RGBA (or gray + alpha) image whose
   alpha is not opaque everywhere -- a render or a cut-out with a transparent
@@ -727,7 +795,10 @@ the geometric median of all camera positions are rejected (default: off).
 
 `require_image_files=false` keeps frames whose image file is missing — the
 standalone viewer uses this to load camera poses from a dataset shipped
-without pixels.
+without pixels. Geometry processes only photos it can resolve. For Metashape,
+it matches whole names from the project photo table or camera labels. This
+prevents a partial match from applying a missing photo's calibration to a
+different photo.
 
 ## Resolution
 
@@ -750,62 +821,53 @@ When the divisor is a whole number above 1, `cache_downscaled_images` (on by
 default) keeps the shrunk colour images beside the originals, at
 `<image_dir>_<d>/<same relative path>` (`data/DownscaleCache.h`), and later
 loads decode those, so a run over large images stops being bound by decoding
-them. JPEG and PNG only (8/16-bit, grey, RGB, RGBA; RGBA is filtered with
-premultiplied alpha), each in its own format, JPEG at quality 95. Sidecar
-masks and training mask settings have no effect on the cached colour. A file
-already there is used when its size is the original's divided by `d` under any
-rounding mode and it ends like a whole file; otherwise the original loads, and
-that file is never overwritten. Masks, depths and normals are not affected:
-they load at their own size whatever the divisor. On 60 MP JPEGs at divisor 8,
-500 steps took 49 s uncached, 10 s on the run that writes the cache, 5 s after.
+them. The same folders serve every load at half its file's size or less:
+progressive stages and `max_resolution` read the coarsest of `<image_dir>_<d>`,
+`_<2d>`, `_<4d>` ... (`_2`, `_4`, `_8` ... without a whole divisor) that
+still covers the load, write it on first use, and filter it the rest of the
+way. Each is the previous one halved, rounded down.
 
-`max_resolution` on its own, or a divisor that is not a whole number, has no
-such folder, and a file larger than its camera is decoded at full size and
-filtered down on every load. The same setting covers that with a fitted copy:
-the first load of a JPEG or PNG writes the pixels it produced, and every later
-load, in this run or the next, decodes that file instead.
+- **Formats.** JPEG and PNG sources only. 8-bit grey and RGB copies are JPEG
+  at quality 95 without chroma subsampling, whatever the source's format;
+  16-bit images and images with alpha keep a PNG at their own bit depth,
+  alpha filtered premultiplied, so a composite colour still applies when they
+  load. A copy keeps the original's name, so `images_2/x.png` can hold JPEG
+  data; every decoder here reads the format from the bytes. EXR and TIFF are
+  not copied.
+- **Pixels.** A copy holds the file's own pixels, area filtered; the EXIF turn
+  and any composite apply when it loads, so all of them share one copy. The
+  run that writes a copy trains on the bytes it wrote, so cold and warm runs
+  agree. Against cache off, a JPEG copy differs by its compression error,
+  40-43 dB PSNR on photographs.
+- **Reuse.** A file already there is used when its size is the original's
+  divided by the factor under any rounding mode and it ends like a whole file;
+  otherwise a finer copy or the original loads, and that file is never
+  overwritten. An edited original keeps its old copy until the folder is
+  deleted, which is always safe.
+- **Discovery.** Each folder Spirula writes gets a `.spirula-downscaled`
+  file. SfM and the app's image scans skip marked `<name>_<digits>` folders;
+  one without the marker, such as a dataset's own `images_2/`, stays an
+  ordinary folder.
+- **Disk.** Writing stops with a warning once it would leave the volume with
+  under 4 GiB free; loads then decode the originals.
 
-- **When.** The file has at least twice its camera's pixels, and no
-  whole-divisor cache applies. Below that the copy saves little for its size.
-- **Where.** `.spirula-progressive/<image-folder>/<width>x<height>-fit/`
-  beside the image folder, a lossless 8- or 16-bit RGB PNG per image.
-  `-r<quarter turns>` is added for an image loaded turned and `-bg<colour>`
-  for one composited onto a background. Image discovery skips the folder.
-- **Pixels.** The copy holds the image as it loads: turned, alpha composited
-  or dropped, at the camera's size. A run trains on the same bytes without
-  the copy, while writing it and when reading it back.
-- **Disk.** About 2 bytes a pixel for photographs, two thirds of the
-  uncompressed image: 20 MB for a 10 MP camera, 38 GB for 1,900 of them.
-  Writing stops with a warning once the volume would be left with less than
-  the larger of 4 GiB and 5% of its size; loads then decode the originals.
-- **Reuse.** A copy is named after the original's file name, size and
-  modification time, so an edited original gets a new one and the old one
-  stays until the folder is deleted, which is always safe. On a machine
-  whose disk does not persist, keep the folder with the dataset, or the
-  first pass over the images pays for the full decode and the write again.
-- **Not covered.** EXR and TIFF, and a whole divisor used together with a
-  cap: there the `<image_dir>_<d>/` file is filtered to the cap on each load.
+Sidecar masks and training mask settings have no effect on the cached colour.
+Masks, depths and normals are not affected: they load at their own size
+whatever the divisor. On 60 MP JPEGs at divisor 8, 500 steps took 49 s
+uncached, 10 s on the run that writes the cache, 5 s after. A cap or a
+fractional divisor that leaves the camera above half its file's size per side
+has no copy, and each load decodes the full file and filters it down.
 
-Writing a copy costs about one more load, so the first pass over the images is
-slower than without it and each later one faster. On an M3 Pro while other
-jobs used the CPU, one thread, per image:
+A copy costs a full decode and an encode once, and then saves most of the
+decode. One thread on a Ryzen 7 7800X3D, decoding from memory, Mip-NeRF 360
+garden (17.4 MP JPEGs at 0.64 bytes a pixel) and a 1920 x 1920 video
+extraction at 0.20 bytes a pixel:
 
-| File, camera | Pixel ratio | Direct load | Load that writes | Load from the copy |
-|---|---:|---:|---:|---:|
-| 43 MP JPEG, 1600 × 1036 | 26 | 565 ms | 685 ms | 44 ms |
-| 43 MP JPEG, 4096 × 2654 | 4 | 917 ms | 1769 ms | 175 ms |
-| 43 MP JPEG, 5187 × 3361 | 2.5 | 1009 ms | 2295 ms | 376 ms |
-| 1.1 MP JPEG, 648 × 419 | 4 | 19 ms | 36 ms | 9 ms |
-| 1.1 MP JPEG, 899 × 582 | 2.1 | 23 ms | 49 ms | 13 ms |
-
-Whether that changes the step rate depends on whether the run was waiting for
-images (`--log-performance true` reports the share). The same machine, 185
-JPEGs of 43 MP at 0.43 bytes a pixel: at `max_resolution 1600` steps waited
-for data 24-49% of the time and ran at 7-10 a second without copies, 20% and
-10 a second on the run that wrote them, and 0% and 12-20 a second after; at
-`max_resolution 800`, 56-63% and 7 a second before, 0% and 29 a second after.
-With files that decode faster (17 MP at 0.2 bytes a pixel) it waited 0-16%
-and was bound by the GPU, where the copies only save CPU.
+| Load | garden | 1920 x 1920 |
+|---|---:|---:|
+| Original, full decode | 140 ms, 11.1 MB | 24 ms, 0.75 MB |
+| `_2` copy: encode, then decode | 116 ms, then 38 ms, 2.4 MB | 22 ms, then 6.9 ms, 0.52 MB |
+| `_4` copy: decode | 8.9 ms, 0.77 MB | |
 
 A caller with no image decoders leaves `probe_image_size` null and gets the
 reconstruction's resolution unchanged; the WebAssembly viewer does exactly that.
@@ -1180,17 +1242,19 @@ See docs/notes/source-preview.md and docs/notes/dataset-rerun.md.
 
 Several cameras log their exposure per frame beside their IMU
 (`sfm/core/Telemetry.h`): a GoPro's `SHUT` and `ISOE`, the Insta360 trailer's
-shutter record, a DJI Avata 360's ISO and shutter, a QooCam's `EXP`. Shared
-extraction writes the one nearest each frame into that frame's JPEG as EXIF
-`ExposureTime` / `ISOSpeedRatings`, timed `index / fps` exactly as SfM times
+shutter record, a DJI Avata 360's ISO and shutter, a QooCam's `EXP`, and the
+`.SRT` a DJI drone writes beside its video. Shared extraction writes the one
+nearest each frame into that frame's JPEG as EXIF `ExposureTime` /
+`FNumber` / `ISOSpeedRatings`, timed `index / fps` exactly as SfM times
 the frame, so the `hdr` preset's `--ppisp-exposure-from-exif` seeds PPISP from
 video as it does from photos. Nothing else goes into the block: no focal, no
-orientation, no GPS (SfM reads a video's GPS from the video itself). It needs
+orientation, no GPS (SfM reads a video's GPS from the video or its `.SRT`). It needs
 the telemetry reader and shared extraction, so a build without `SS_BUILD_SFM`
 or `SS_BUILD_SAM` writes none, and a PNG frame carries none.
 
-No video logs an aperture, and only some log an ISO, so the trainer compares
-images across sources only when each records shutter, aperture **and** ISO.
+Only a DJI drone's `.SRT` logs an aperture, and only some videos log an ISO,
+so the trainer compares images across sources only when each records shutter,
+aperture **and** ISO.
 An image missing any is compared only with its own folder's images that record
 the same factors, and each such group starts at its own mean. A night video
 locked at 1/500 s with an unlogged auto ISO is as bright as photos taken at

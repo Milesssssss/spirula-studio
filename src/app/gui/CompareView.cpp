@@ -278,6 +278,8 @@ void CompareView::attach(Model& m) {
             break;
     }
     bind_file_views(m.panel, m.path, m.src.file(), file_to_norm_of(m));
+    const auto moved = _saved_moves.find(m.src.file());
+    m.moved = moved == _saved_moves.end() ? spirula::Sim3() : moved->second;
     m.attached = true;
     // Land on whatever the panes already showing are looking at, so a model
     // added to a view in progress does not arrive facing somewhere else.
@@ -313,18 +315,11 @@ void CompareView::ensure_viewer_overlay() {
                            0, 0, 1, c[2]};
     std::vector<int32_t> models_i{0}, w_i{64}, h_i{64},   // 0 = PINHOLE
                          dist_tier{0};                    // 0 = None
-    auto tvf = [](std::vector<float>& v, std::vector<int64_t> shape) {
-        return TorchTensorView{(uint64_t)(uintptr_t)v.data(),
-                               (uint32_t)sizeof(float), std::move(shape)};
-    };
-    auto tvi = [](std::vector<int32_t>& v, std::vector<int64_t> shape) {
-        return TorchTensorView{(uint64_t)(uintptr_t)v.data(),
-                               (uint32_t)sizeof(int32_t), std::move(shape)};
-    };
-    engine_viewer_init(tvi(models_i, {1}), tvf(intrins, {1, 4}),
-                       tvf(dist, {1, kCameraDistortionParams}),
-                       tvi(dist_tier, {1}), tvf(c2w, {1, 3, 4}),
-                       tvi(w_i, {1}), tvi(h_i, {1}),
+    auto one = [](std::vector<int32_t>& v) { return BufferView<1>(v.data(), 4, {1}); };
+    engine_viewer_init(one(models_i), BufferView<2>(intrins.data(), 4, {1, 4}),
+                       BufferView<2>(dist.data(), 4, {1, kCameraDistortionParams}),
+                       one(dist_tier), BufferView<3>(c2w.data(), 4, {1, 3, 4}),
+                       one(w_i), one(h_i),
                        /*camera_size=*/radius * 1e-3f);
     engine_viewer_set_grid(radius, unit);
 }
@@ -546,6 +541,11 @@ void CompareView::begin_edit(int index) {
                               const spirula::Sim3& placement) {
         std::string dir;
         _render.note_saved(saved, placement);
+        if (_edit_index >= 0 && _edit_index < count()) {
+            const spirula::Sim3 move = placement * _models[(size_t)_edit_index]->moved;
+            if (move.is_identity(1e-9)) _saved_moves.erase(saved);
+            else _saved_moves[saved] = move;
+        }
         const int n = render::copy_moved_projects(source, saved, placement, dir);
         if (n > 0) _log.push_back(spirula::i18n::format(rmsg::projects_moved, {(long long)n, dir}));
         if (_on_model_saved) _on_model_saved(saved);
@@ -785,9 +785,11 @@ void CompareView::feed_render() {
             }
             case render::SourceView::Mesh:
                 si.dataset = run_dataset(m.src.file());
+                si.dataset_to_file = m.moved;
                 break;
             default:
                 si.dataset = run_dataset(v.file);
+                si.dataset_to_file = m.moved;
                 // Splats deleted in the editor stay deleted in the render,
                 // even while an effect rewrites the others.
                 if (_edit_index == i && _edit.active() &&
@@ -1156,10 +1158,11 @@ void CompareView::draw_pane(int index, const ImVec2& size, const std::function<v
             ui::TextDisabledRaw(m.src.error());
             break;
         case SplatViewer::State::Ready:
-            if (_render_index == index) _render.draw_status();
-            else if (_edit_index == index && _edit.active()) _edit.draw_status();
-            else if (_edit_index == index && _edit_loading.load())
-                ui::TextDisabled(emsg::edit_preparing);
+            // Render mode's hints sit over the view, where their length moves nothing.
+            if (_render_index != index && _edit_index == index) {
+                if (_edit.active()) _edit.draw_status();
+                else if (_edit_loading.load()) ui::TextDisabled(emsg::edit_preparing);
+            }
             // Nothing is training, so nothing changes between frames unless
             // the camera does: the viewport renders on demand.
             m.panel.draw(/*training=*/false);

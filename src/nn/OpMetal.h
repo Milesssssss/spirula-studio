@@ -17,4 +17,7 @@ bool metal_conv2d_depthwise(const Tensor& out, const Tensor& in, const Tensor& w
                             const ConvOpts& o);
 bool metal_resize_bilinear(const Tensor& out, const Tensor& in, bool align_corners);
 
+// Releases the compiled graphs. nn::shutdown() calls it once the stream is idle.
+void metal_shutdown();
+
 }  // namespace nn

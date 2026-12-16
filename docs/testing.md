@@ -47,6 +47,15 @@ all-zero reference depth must give zero depth loss and gradients, while valid
 depth must retain finite supervision. It covers masks, multiple scales and
 3-million-pixel frames.
 
+`bilagrid_wide_index` is self-checking on both backends and needs ~7 GB of
+VRAM: it fills an fp32 table past 2^30 cells and a q16 table past 2^31, and
+every sampler family, TV, the fused optimizers, the q16 encode and the affine
+init must agree with a small table holding the same grids at the same
+256-cell phase. `SS_BILAGRID_WIDE=1` puts the samplers on their wide path at
+any table size (CUDA's 64-bit instantiation, Vulkan's per-grid rebase), so
+`bilagrid_parity` covers both paths; on Vulkan `SS_BILAGRID_SWEEP_CELLS=<n>`
+also caps a whole-table sweep at n cells a dispatch.
+
 `projective_depth_test` checks anchor projection invariance, depth descent,
 bearing information, and packed observation indexing; it also supports the
 dump/compare workflow below. `fpbo_parity` and `fpbo_split_parity` exercise
@@ -356,8 +365,9 @@ also checks grid assembly, crop, rotation, mirroring, dimensions, and EXIF.
 
 `data_manager_validation_test` generates two RGB images and checks that disk
 prefetch delivers 64 training steps without pulling in the held-out view.
-It also covers CPU caching, an empty holdout, indexed fetch, teardown with a
-full ready queue, and retry or abort after a missing-file error. No GPU,
+It also covers CPU caching, including a reused batch slot that must come back
+zeroed for an image without a normal map, an empty holdout, indexed fetch,
+teardown with a full ready queue, and retry or abort after a missing-file error. No GPU,
 models, or input dataset are needed.
 
 ```sh

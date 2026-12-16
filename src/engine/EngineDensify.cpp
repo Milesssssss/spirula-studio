@@ -12,30 +12,6 @@
 #include <vector>
 
 
-// Helper: build DeviceVector<T> from TorchTensorView (non-owning view).
-template<typename T>
-static inline DeviceVector<T> _dv(const TorchTensorView& tv) {
-    return DeviceVector<T>(tv);
-}
-// For null-able TorchTensorViews, return default (null) DeviceVector.
-template<typename T>
-static inline DeviceVector<T> _dv_or_null(const TorchTensorView& tv) {
-    if (std::get<0>(tv) == 0) return DeviceVector<T>();
-    return DeviceVector<T>(tv);
-}
-// For [N, K, C] tensors like features_sh: flatten to [N*K, C] then build DeviceVector.
-template<typename T>
-static inline DeviceVector<T> _dv_flat(const TorchTensorView& tv) {
-    if (std::get<0>(tv) == 0) return DeviceVector<T>();
-    const auto& shape = std::get<2>(tv);
-    int64_t flat_count = 1;
-    for (size_t i = 0; i + 1 < shape.size(); i++) flat_count *= shape[i];
-    TorchTensorView flat_tv(std::get<0>(tv), std::get<1>(tv),
-        {flat_count, (int64_t)(sizeof(T) / std::get<1>(tv))});
-    return DeviceVector<T>(flat_tv);
-}
-
-
 // One damped Richardson-Lucy step of the learned score, when this step's
 // raster bwd accumulated the ratio map. The prior follows the stats it leaves
 // one step late, through a readout that never waits on the device.
@@ -300,9 +276,7 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
     DeviceVector<float3> dv_features_sh;
     {
         auto& t = engine().world.features_sh;
-        TorchTensorView tv((uint64_t)t.data_ptr(), 4,
-            {t.size<0>() * t.size<1>(), 3LL});
-        dv_features_sh = DeviceVector<float3>(tv);
+        dv_features_sh = DeviceVector<float3>(t.data_ptr(), t.size<0>() * t.size<1>());
     }
     auto& dv_g1_means = engine().optim.g1_means;
     auto& dv_g1_quats = engine().optim.g1_quats;
@@ -337,15 +311,12 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
         uint8_t* packed = engine().optim.use_fused_proj_bwd_optim
             ? engine().optim.sh_quant_state_fpbo.packed_ptr()
             : engine().optim.sh_quant_state.packed_ptr();
-        TorchTensorView tv((uint64_t)packed, 1, {sh_flat, 12LL});
-        dv_g1_features_sh = DeviceVector<float3>(tv);
-        dv_g2_features_sh = DeviceVector<float3>(tv);
+        dv_g1_features_sh = DeviceVector<float3>((float3*)packed, sh_flat);
+        dv_g2_features_sh = dv_g1_features_sh;
     } else {
         // Non-quantized: storage is float3 N*K elements (12 bytes each), shape [N*K, 3], element_size=4
-        TorchTensorView tv1((uint64_t)engine().optim.g1_features_sh.data_ptr(), 4, {sh_flat, 3LL});
-        TorchTensorView tv2((uint64_t)engine().optim.g2_features_sh.data_ptr(), 4, {sh_flat, 3LL});
-        dv_g1_features_sh = DeviceVector<float3>(tv1);
-        dv_g2_features_sh = DeviceVector<float3>(tv2);
+        dv_g1_features_sh = DeviceVector<float3>((float3*)engine().optim.g1_features_sh.data_ptr(), sh_flat);
+        dv_g2_features_sh = DeviceVector<float3>((float3*)engine().optim.g2_features_sh.data_ptr(), sh_flat);
     }
     auto& dv_radii = engine().optim.radii;
     auto& dv_accum_buf = engine().optim.accum_buffer;
@@ -533,6 +504,17 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
         region.weight = DeviceVector<float>();
     }
 
+    DeviceVector<float2> export_weights;
+    DeviceVector<float2> export_score;
+    if (do_densify && cfg.preserve_export_score &&
+        engine().optim.densify_sample_score.data_ptr()) {
+        export_score = engine().optim.densify_sample_score;
+        export_weights.resize(PoolSlot::EngDensifyExportWeights, max_num_splats);
+        backend::memcpy_sync(export_weights.data_ptr(), export_score.data_ptr(),
+                             size_t(cur_num_splats) * sizeof(float2), backend::MemcpyKind::DeviceToDevice);
+    }
+    auto sample_score = export_weights.data_ptr() ? export_weights : engine().optim.densify_sample_score;
+
     int num_added = 0;
     const int64_t split_budget = cfg.max_split_fraction < 1.0f
         ? std::max<int64_t>(1, (int64_t)(cfg.max_split_fraction * (float)cur_num_splats))
@@ -581,7 +563,7 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
             dv_means, dv_quats, dv_scales, dv_opacs, dv_features_dc, dv_features_sh,
             dv_g1_means, dv_g1_quats, dv_g1_scales, dv_g1_opacs, dv_g1_features_dc, dv_g1_features_sh,
             dv_g2_means, dv_g2_quats, dv_g2_scales, dv_g2_opacs, dv_g2_features_dc, dv_g2_features_sh,
-            dv_accum_buf, engine().optim.densify_sample_score, dv_bias_steps,
+            dv_accum_buf, sample_score, export_score, dv_bias_steps,
             dv_visit, (uint32_t)std::max(cfg.dead_after_steps, 0),
             dv_max_weight, min_weight, dead_by_opacity,
             sh_optim_bits, num_sh,
@@ -624,7 +606,7 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
                     dv_means, dv_quats, dv_scales, dv_opacs, dv_features_dc, dv_features_sh,
                     dv_g1_means, dv_g1_quats, dv_g1_scales, dv_g1_opacs, dv_g1_features_dc, dv_g1_features_sh,
                     dv_g2_means, dv_g2_quats, dv_g2_scales, dv_g2_opacs, dv_g2_features_dc, dv_g2_features_sh,
-                    dv_accum_buf, weights, oversize, cfg.oversize_score_blend,
+                    dv_accum_buf, weights, export_score, oversize, cfg.oversize_score_blend,
                     dv_bias_steps, dv_visit, dv_max_weight,
                     sh_optim_bits, num_sh,
                     dv_sh_quant_bounds, sh_bounds_per_splat,
@@ -634,15 +616,13 @@ int engine_densify_step(int step, int max_steps, const DensifyConfig& cfg) {
                     seed
                 );
             };
-            auto& dv_score = engine().optim.densify_sample_score;
+            auto& dv_score = sample_score;
             if (n_oversize > 0) {
                 const int n_quota = n_oversize;
                 n_oversize = add_split(cur_num_splats, n_oversize, dv_score, dv_oversize,
                                        2 * step + 1 + 0x5bf03635u);
                 num_added -= n_quota - n_oversize;
-                // The split kernel carries accum_buf src -> dst but not the
-                // transformed score, so the second draw would rank the new
-                // splats on whatever those slots held in a past life.
+                // Do not sample first-draw children in the second draw.
                 if (dv_score.data_ptr())
                     backend::memset_sync(dv_score.data_ptr() + cur_num_splats,
                                          0, (size_t)n_oversize * sizeof(float2));

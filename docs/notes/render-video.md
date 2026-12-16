@@ -69,6 +69,10 @@ pane shows: the guess while *auto-level* is on, else the file's own +Z --
 off by default for a frame that was measured or saved from the editor. A
 model turned in the editor was levelled by hand against the pane, so its up
 is the pane's, not the guess turned along with it (`RenderSession::scene_up`).
+So is one saved turned: a point cloud keeps auto-level off, and a splat or
+mesh saved moved has its run's cameras carried by the move
+(`SourceInfo::dataset_to_file`). Only this session knows that move -- the file
+records nothing -- so the same file opened later takes its run's guess again.
 Until a second key is laid out up follows all of these as they change
 (`follow_scene_up`); after that it turns with the keys. A model nothing
 levels offers *Take up from the view*. Up decides how an orbit turns, how an aimed camera stays
@@ -244,7 +248,12 @@ and the points are exact. Splats render with the primitive *Render as* names,
 whose distortion folds over itself somewhere in the frame, which
 `lens_needs_ut` finds by the engine's `is_valid_distortion` on a grid twice
 the frame's size -- and elsewhere what the model was trained as, Mip or 3DGS,
-since 3DGUT cuts a large splat near the camera along its square tiles. The
+since 3DGUT cuts a large splat near the camera along its square tiles. A 3DGS
+or Mip splat that crosses an equirectangular frame's seam is drawn on both
+sides: the tile pass bins it a second time one image width over, and the
+rasterizer measures each pixel from the copy nearest its tile
+(`ProjEllipseView::wrap_x`). Near the poles the 2D ellipse still smears,
+which is why the whole sphere goes to 3DGUT. The
 viewport, which never distorts, keeps its own three and the model's own
 default.
 
@@ -261,8 +270,21 @@ panel's slider. A click hits any drawn line or axis.
 The camera's own picture sits in a resizable corner, fills the view, or sits
 beside it: then the pane's controls run the whole width and the view and the
 picture share the row under them, a splitter between. In both full and split
-views, dragging on the picture turns the camera, right-drag slides, the wheel
-moves and Ctrl+wheel zooms.
+views the picture steers the key at the playhead, made there if there is
+none, with the viewport's own input (`held_nav_keys`, `drag_pans`,
+`pressed_nav_mode` in NavCamera): right-drag slides, the wheel and WASD /
+arrows / E/Q move, Ctrl+wheel zooms, and the button in its corner or
+Alt+1..4 picks how a drag turns it -- the viewport's four modes, or
+*Automatic*, which orbits an aimed key's point and turns a free one in place
+-- and the speed. The gamepad steers the picture once the pointer was last
+over it rather than over the view (`owns_gamepad`). One gesture steers one
+key, followed by the playhead, even where constant speed moves its visit.
+While playing or exporting the picture only shows; a press on it stops
+playback and steers nothing until let go.
+
+The hint for what the keys do sits over the view's bottom-left corner, beside
+the corner picture on either side or above it: its length changes as an operator starts and
+ends, which above the view moved the view.
 
 ## Transitions
 

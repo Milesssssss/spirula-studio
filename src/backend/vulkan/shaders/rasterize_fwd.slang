@@ -100,7 +100,6 @@ struct RasterFwd2dParams {
     uint32_t macro_log2;
     uint32_t out_depth_on;  // 0: nothing reads the depth, out_depth unbound
     float kernel_cut;  // Primitive3DGS::kernel_vis: > 0 cut and renormalized, 0 gaussian
-    uint32_t _pad0;
 };
 
 [shader("compute")]
@@ -186,6 +185,10 @@ void rasterize_fwd_2d(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
             float f_opac = scr2_opac(r);
             if (f_opac > ALPHA_THRESHOLD) {
                 float2 f_xy = scr2_xy(r);
+                // Across the seam: the copy of the splat nearest this micro-tile.
+                if (kWrapX > 0.0f)
+                    f_xy.x += kWrapX *
+                              round((mt_bx0 + 0.5f * float(TILE_SIZE_X) - f_xy.x) / kWrapX);
                 float3 f_conic = scr2_conic(r);
                 float reach = kernel_reach_precomp(f_opac, has_cut, cut_ec);
                 float kk = 0.5f / reach;
@@ -686,6 +689,8 @@ const int kSurfel = 0;
 [SpecializationConstant]
 const int kNormal = 0;
 
-// Declared last: spec IDs follow declaration order (see dist_spec.slang).
+// Spec IDs follow declaration order (see dist_spec.slang).
 [SpecializationConstant]
 const int kDistortion = 0;
+[SpecializationConstant]
+const float kWrapX = 0.0f;  // 2D equirectangular wrap period in pixels

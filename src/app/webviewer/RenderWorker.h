@@ -125,8 +125,8 @@ struct ViewRequest {
     // already downloads -- no extra VRAM or render pass.
     int pick_px = -1, pick_py = -1;
     // A scene viewer's fill over the model's sky: 1 `bg_color` (display sRGB),
-    // 2 `bg_picture`, `bg_rot` taking this request's frame into its. 0 frees
-    // the slot's copy of the picture; -1 (the sky) leaves it for its owner.
+    // 2 `bg_picture` with `bg_rot` into its frame, 3 nothing at all. 0 frees
+    // the slot's picture; -1 (the sky) leaves it for its owner.
     int bg_mode = -1;
     float bg_color[3] = {0.0f, 0.0f, 0.0f};
     std::shared_ptr<const ViewerBackgroundPicture> bg_picture;
@@ -185,13 +185,14 @@ public:
 
     // Latest-wins submit; returns the request id.
     uint64_t submit(const ViewRequest& q);
-    // Block up to timeout_s for the result of request `id`.
+    // Block up to timeout_s for the result of request `id`, or until stopped.
     bool wait_result(uint64_t id, ViewResult& out, double timeout_s);
     // Non-blocking: true when the result of request `id` is available.
     bool try_get_result(uint64_t id, ViewResult& out);
     // The same, handing the result over rather than copying it -- a frame's
     // pixels, for the one consumer that asked; 0 s does not wait.
     bool take_result(uint64_t id, ViewResult& out, double timeout_s);
+    bool busy() const;
 
     const ViewerRenderConfig& config() const;
     // Drawn over frames that ask for it (ViewRequest::show_roi), in the

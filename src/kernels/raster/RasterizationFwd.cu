@@ -29,7 +29,8 @@ void rasterize_to_pixels_fwd_kernel_wrapper(
     RenderOutput::Buffer render_distortions, // [I, image_height, image_width, ...]
     float *__restrict__ render_median, // [I, image_height, image_width, 1], optional
     const SplatScoreRender score,
-    const float kernel_cut
+    const float kernel_cut,
+    const float wrap_x
 );
 
 template <typename SplatPrimitive, DistortionType dist_type, bool output_median,
@@ -54,7 +55,8 @@ inline void launch_rasterize_to_pixels_fwd_kernel(
     RenderOutput::Tensor distortions,
     DeviceTensor3D<float> render_median,
     const SplatScoreRender& score,
-    float kernel_cut
+    float kernel_cut,
+    float wrap_x
 ) {
     // splats_w.size() returns max_num_splats (pre-allocated); the projection
     // layout uses cur_num_splats per camera stride. See RasterizationBwd.cu
@@ -83,7 +85,7 @@ inline void launch_rasterize_to_pixels_fwd_kernel(
         last_ids.data_ptr(),
         dist_any(dist_type) ? distortions.buffer() : RenderOutput::Buffer(),
         output_median ? render_median.data_ptr() : nullptr,
-        score, kernel_cut
+        score, kernel_cut, wrap_x
     );
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
@@ -100,8 +102,8 @@ inline std::tuple<
 > rasterize_to_pixels_fwd_tensor(
     // Gaussian parameters
     int64_t num_splats,  // = cur_num_splats
-    std::vector<DeviceTensorFloatND> splats_w,
-    std::vector<DeviceTensorFloatND> splats_s,
+    std::vector<DeviceTensorFloat2D> splats_w,
+    std::vector<DeviceTensorFloat2D> splats_s,
     DeviceVector<int32_t> gaussian_ids,
     // image size
     const uint32_t image_width,
@@ -112,7 +114,8 @@ inline std::tuple<
     int macro_log2,                             // binning granularity
     bool output_depth,
     const SplatScoreRender& score,
-    float kernel_cut
+    float kernel_cut,
+    float wrap_x
 ) {
     int64_t batch = tile_offsets.size<0>();
 
@@ -147,7 +150,7 @@ inline std::tuple<
         render_last_ids,
         distortions,
         render_median,
-        score, kernel_cut
+        score, kernel_cut, wrap_x
     );
 
     return std::make_tuple(
@@ -165,8 +168,8 @@ static std::tuple<
     RenderOutput::TensorTuple, DeviceTensor3D<float>
 > rasterize_to_pixels_2d_fwd(
     int64_t num_splats,
-    const std::vector<DeviceTensorFloatND>& splats_w,
-    const std::vector<DeviceTensorFloatND>& splats_s,
+    const std::vector<DeviceTensorFloat2D>& splats_w,
+    const std::vector<DeviceTensorFloat2D>& splats_s,
     const DeviceVector<int32_t>& gaussian_ids,
     const uint32_t image_width,
     const uint32_t image_height,
@@ -177,7 +180,8 @@ static std::tuple<
     bool output_median,
     bool output_depth,
     const SplatScoreRender& score,
-    float kernel_cut
+    float kernel_cut,
+    float wrap_x
 ) {
 #define _F(DT, M, S) rasterize_to_pixels_fwd_tensor<Vanilla3DGS<0>, DT, M, S>
 #define _DISPATCH_FWD(DT) (output_median \
@@ -194,7 +198,7 @@ static std::tuple<
         num_splats,
         splats_w, splats_s, gaussian_ids,
         image_width, image_height,
-        tile_offsets, flatten_ids, macro_log2, output_depth, score, kernel_cut
+        tile_offsets, flatten_ids, macro_log2, output_depth, score, kernel_cut, wrap_x
     );
 }
 
@@ -213,8 +217,8 @@ std::tuple<
 > rasterize_to_pixels_3dgs_fwd(
     // Gaussian parameters
     int64_t num_splats,
-    std::vector<DeviceTensorFloatND> splats_w,
-    std::vector<DeviceTensorFloatND> splats_s,
+    std::vector<DeviceTensorFloat2D> splats_w,
+    std::vector<DeviceTensorFloat2D> splats_s,
     DeviceVector<int32_t> gaussian_ids,
     // image size
     const uint32_t image_width,
@@ -228,12 +232,14 @@ std::tuple<
     bool output_depth,            // false: nothing reads the depth, leave it out
     SplatScoreRender score,
     // Primitive3DGS::kernel_vis: > 0 cut and renormalized, 0 the full gaussian
-    float kernel_cut
+    float kernel_cut,
+    // > 0: x repeats every wrap_x pixels (an equirect panorama)
+    float wrap_x
 ) {
     return rasterize_to_pixels_2d_fwd(
         num_splats, splats_w, splats_s, gaussian_ids, image_width, image_height,
         tile_offsets, flatten_ids, macro_log2, dist_type, output_median,
-        output_depth, score, kernel_cut);
+        output_depth, score, kernel_cut, wrap_x);
 }
 
 
@@ -252,8 +258,8 @@ std::tuple<
 > rasterize_to_pixels_mip_fwd(
     // Gaussian parameters
     int64_t num_splats,
-    std::vector<DeviceTensorFloatND> splats_w,
-    std::vector<DeviceTensorFloatND> splats_s,
+    std::vector<DeviceTensorFloat2D> splats_w,
+    std::vector<DeviceTensorFloat2D> splats_s,
     DeviceVector<int32_t> gaussian_ids,
     // image size
     const uint32_t image_width,
@@ -267,10 +273,12 @@ std::tuple<
     bool output_depth,            // false: nothing reads the depth, leave it out
     SplatScoreRender score,
     // Primitive3DGS::kernel_vis: > 0 cut and renormalized, 0 the full gaussian
-    float kernel_cut
+    float kernel_cut,
+    // > 0: x repeats every wrap_x pixels (an equirect panorama)
+    float wrap_x
 ) {
     return rasterize_to_pixels_2d_fwd(
         num_splats, splats_w, splats_s, gaussian_ids, image_width, image_height,
         tile_offsets, flatten_ids, macro_log2, dist_type, output_median,
-        output_depth, score, kernel_cut);
+        output_depth, score, kernel_cut, wrap_x);
 }

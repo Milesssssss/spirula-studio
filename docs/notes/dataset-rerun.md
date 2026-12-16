@@ -20,8 +20,11 @@ runs.
 `<workspace>/.spirula-dataset.json` (`DatasetRecord.h`) holds two things:
 
 - **The panel's settings** -- the preset field table plus the input rows
-  (lens per row, rate, rig, order, clicks) -- kept once as the last run
-  started and once per step as the run that *made* that step started. Reading
+  (lens per row, rate, rig, order, drawn areas, clicks) -- kept once as the
+  last run started and once per step as the run that *made* that step started.
+  The masks' copy is written when the run starts making masks, not when it is
+  launched: a run stopped before then, or paused to review its frames, leaves
+  the drawing and settings the masks on disk were made with. Reading
   merges them by step: a setting that feeds the reconstruction is taken from
   the run that built the reconstruction, so a run that kept the model with
   other settings on screen does not speak for it. Which step a preset key
@@ -104,7 +107,7 @@ Per step, in order, the first that applies:
 | the reconstruction is made again | -- | -- | -- | redo |
 | no record | **redo, ask**¹ | reuse | reuse | check maps, add what is missing² |
 | made from an older output of the step before | -- | redo | redo | redo |
-| record incomplete, same fields | finish | finish | finish | finish |
+| record incomplete, same fields | finish | finish⁴ | finish | finish |
 | video frames with no timing, record incomplete | redo³ | -- | -- | -- |
 | fields differ | **redo, ask** | redo | **redo, ask** | redo |
 | same fields | reuse | reuse | reuse | reuse, or add kinds |
@@ -115,6 +118,9 @@ Dataset images and photographs read in place are reused by the first row.
 ³ An extraction that was interrupted: a video's frames cannot be told finished
 from half written, so they are made again -- without asking, since nothing
 finished is lost. The list says "the last run was interrupted".
+⁴ Unless the interrupted run was replacing older masks (`StepRecord::replaces`):
+resuming skips masks already on disk, and some of them would be the old ones.
+They are all made again, and the list says "the last run was interrupted".
 
 "Ask" is the confirmation before the run: frames re-extracted or a
 reconstruction rebuilt that nobody asked to redo. It names those steps with
@@ -134,27 +140,35 @@ the dataset screen first, or use a fresh output folder for the batch.
 
 ### Frame source identity
 
-An unchanged path is not proof of an unchanged capture. The panel compares a
-cheap inventory (relative image names, sizes and modification times for a
-photo folder; file metadata for a video and its file-backed LUT). Before
-planning a run, the runners also hash the source bytes with SHA-256. This
-detects a video, photo or LUT replaced in place even when its size and
-timestamp were preserved, as well as photographs added, removed or renamed.
-These identities are stored with the frames step.
+An unchanged path is not proof of an unchanged capture. An input's identity
+(`source_inventory`) lists the relative name, size and modification time of
+each file it reads: the video and its file-backed LUT, or every image of a
+photo folder. It catches a source re-recorded, edited or replaced, and
+photographs added, removed or renamed. The panel computes it for its preview.
+The runners take it once before planning and store it with the frames step.
 
-A changed source inventory or content requires frame extraction again:
+The identity reads no file contents. Earlier versions also hashed every source
+byte with SHA-256 (`source_content`), so each run of any step reread the whole
+capture, which took minutes for a multi-GB video on a slow drive. That field
+is ignored in old records. A replacement that keeps a file's exact size and
+timestamp now goes unnoticed. Such a replacement needs deliberate copying
+with the timestamp kept, so use **Redo them** after one.
+
+A changed source identity requires frame extraction again:
 **Keep them, run the rest** cannot override it. An older record without the
-identities also needs a rebuild for external sources. Confirm **Redo them**
+identity also needs a rebuild for external sources. Confirm **Redo them**
 on the dataset screen, or use a fresh workspace; a batch row cannot grant
 that consent. Rebuilding frames also invalidates the downstream masks,
-reconstruction and geometry. The panel's metadata preview can miss a
-same-size, same-timestamp replacement, but the runner's content check cannot.
+reconstruction and geometry.
 
 Sources are checked again before frame completion is recorded. For **Move**
 photo imports, that check happens immediately after transfer, using the
 original inventory names and each file's current source or destination
 location, before blur sorting can move the only copy into `images_skipped/`.
-The intentionally emptied source is not rehashed at final completion.
+A photo moved to another drive is copied, and the copy gets a new timestamp.
+The check uses the original's stamp from just before the copy instead. The
+original is deleted only if its stamp is unchanged after the copy. The
+intentionally emptied source is not checked again at final completion.
 A detected source change fails the step rather than publishing completion;
 rerun preparation. Unreadable sources fail identification. Dataset images
 and photographs read in place are exempt from these external-source checks:
@@ -212,6 +226,14 @@ with the new ones, but not by enough to spend the hour, and "Reconstruct
 again" is one tick away. The fields that say whether masks reach the
 reconstruction at all are soft for the same reason.
 
+The record keeps each input's drawn areas exactly as drawn: shapes, image,
+fisheye border and shrink, per-camera lists, and each row's follow and
+shared-circle choices. A lens border generated from a 360 file's lens choice is
+not kept; it comes back from the restored choice. A record from before drawings
+were kept restores none of them, so its masks read as made with other settings
+until the same areas are drawn again, and it takes the drawing only when masks
+are next made.
+
 Mask files are also written only when their bytes change, so a pass that
 produces the same mask -- the border stencil applied again -- leaves its
 modification time alone, and with it every feature file `spirula sfm` would
@@ -260,6 +282,9 @@ the encoded map is fully written and closed. Reuse requires a recognized
 record matching the current request and the map's SHA-256 checksum. The
 request includes the input image content, camera and face plan, model and
 inference options, image colour/exposure settings, and map kind and encoding.
+The image's SHA-256 is kept in `.spirula-geometry-hashes` in the dataset folder
+by size and modification time, so an image is read for it only when either
+changes. Workers and the check before publishing read the same ledger.
 Depth and normals are checked independently, so a completed normal map does
 not hide a missing depth map or an interrupted sibling write.
 

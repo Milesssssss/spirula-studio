@@ -74,8 +74,9 @@ void check_y_up(const std::filesystem::path& root) {
             "Y-up background matches the training-axes one");
 }
 
-TorchTensorView view(std::vector<float>& data, std::vector<int64_t> shape) {
-    return {(uint64_t)data.data(), 4, std::move(shape)};
+template <size_t R>
+BufferView<(int)R> view(std::vector<float>& data, const int64_t (&shape)[R]) {
+    return BufferView<(int)R>(data.data(), 4, shape);
 }
 
 void seed(int slot = -1) {
@@ -152,6 +153,11 @@ void check_sv(const std::filesystem::path& root, int version) {
     engine_scene_activate(0);
     require(engine_has_background_sv(nullptr, &restored_version) && restored_version == version &&
             engine().background.splat_transfer == 2, "SV scene background not activated");
+    engine_scene_bind_fill(0, 3, nullptr, nullptr);
+    require(!engine().background.enabled && !engine().background.sv_params.data_ptr(),
+            "a fill of nothing kept the scene's SV background");
+    engine_scene_activate(0);
+    require(engine_has_background_sv(), "activation did not restore the SV background");
     engine_scene_activate(1);
     require(!engine_has_background_sv() && !engine().background.sv_params.data_ptr(),
             "scene without background retained the SV background");
@@ -210,6 +216,11 @@ int main() {
         engine_scene_activate(0);
         require(engine_has_background_sh() && engine().background.splat_transfer == 2,
                 "scene background not activated");
+        engine_scene_bind_fill(0, 3, nullptr, nullptr);
+        require(!engine().background.enabled && !engine().background.sh_coeffs.data_ptr(),
+                "a fill of nothing kept the scene's SH background");
+        engine_scene_activate(0);
+        require(engine_has_background_sh(), "activation did not restore the SH background");
         engine_scene_activate(1);
         require(!engine_has_background_sh() && !engine().background.sh_coeffs.data_ptr(),
                 "scene without background retained previous background");

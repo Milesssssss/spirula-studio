@@ -337,6 +337,23 @@ struct WidenToI64 {
     }
 };
 
+// An equirect panorama repeats every wrap_x pixels, so a splat whose box meets
+// the left or right edge reaches on past it: row y's tiles that its copy one
+// period over covers, clear of its own (intersect_tile.slang seam_row).
+inline __device__ int2 seam_row(float2 xy, float3 inv_cov, float wrap_x, int y,
+                                uint32_t tile_width, const BinTile& bt) {
+    const float shift = xy.x < 0.5f * wrap_x ? wrap_x : -wrap_x;
+    const float y0 = y * bt.y - xy.y;
+    const float2 bound = ellipse_range(inv_cov, y0, y0 + bt.y, false);
+    const int w = (int)tile_width;
+    const int x0 = clamp((int)floorf((bound.x + xy.x) * bt.inv_x), 0, w);
+    const int x1 = clamp((int)ceilf((bound.y + xy.x) * bt.inv_x), 0, w);
+    int s0 = clamp((int)floorf((bound.x + xy.x + shift) * bt.inv_x), 0, w);
+    int s1 = clamp((int)ceilf((bound.y + xy.x + shift) * bt.inv_x), 0, w);
+    if (shift > 0.0f) s0 = max(s0, x1); else s1 = min(s1, x0);
+    return int2{s0, s1};
+}
+
 // Four blocks an SM: at the 127 registers nvcc picks, the exact count took 5.5
 // ms on a 10M-splat fisheye view against 4.2 here (6.6 at six blocks, spilling).
 template<bool is_counting_pass, bool is_ellipse, bool panorama = false>
@@ -439,14 +456,24 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
     }
     const int32_t* live = tile_active
         ? tile_active + iid_c * (int64_t)tile_width * tile_height : nullptr;
+    const bool seam = is_ellipse && ellipse.wrap_x > 0.0f &&
+                      (tile_min.x == 0u || tile_max.x == tile_width);
     if constexpr (is_counting_pass) {
         // counting pass only writes out tiles_per_splat
-        if (is_ellipse || sweep_cov)
-            tiles_per_splat[idx] = count_ellipse_grid_overlaps(
+        if (is_ellipse || sweep_cov) {
+            int n = count_ellipse_grid_overlaps(
                 xy, conic, sweep_cov,
                 tile_min.x, tile_max.x, tile_min.y, tile_max.y,
                 by_rows, live, tile_width, bt
             );
+            if (seam)
+                for (int y = tile_min.y; y < (int)tile_max.y; y++) {
+                    const int2 s = seam_row(xy, conic, ellipse.wrap_x, y, tile_width, bt);
+                    for (int x = s.x; x < s.y; x++)
+                        n += !live || live[(int64_t)y * tile_width + x] ? 1 : 0;
+                }
+            tiles_per_splat[idx] = n;
+        }
         else if (fp.means != nullptr) {
             const FootprintSplat fs = footprint_load(fp, ellipse, idx, N, iid_c);
             const int block_width = ((int)tile_width + kIsectBlock - 1) / kIsectBlock;
@@ -529,12 +556,12 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 }
             }
         } else {
-            conic = {conic.z, conic.y, conic.x};
+            const float3 conic_t = {conic.z, conic.y, conic.x};
             for (int x = tile_min.x; x < tile_max.x; x++) {
                 float x0 = x * bt.x - xy.x;
                 float x1 = x0 + bt.x;
 
-                float2 bound = ellipse_range(conic, x0, x1, sweep_cov);
+                float2 bound = ellipse_range(conic_t, x0, x1, sweep_cov);
                 int min_y = clamp(
                     (unsigned)floor((bound.x + xy.y) * bt.inv_y),
                     tile_min.y, tile_max.y
@@ -552,6 +579,17 @@ __global__ void __launch_bounds__(256, 4) intersect_tile_kernel(
                 }
             }
         }
+        if (seam)
+            for (int y = tile_min.y; y < (int)tile_max.y; y++) {
+                const int2 s = seam_row(xy, conic, ellipse.wrap_x, y, tile_width, bt);
+                for (int x = s.x; x < s.y && cur_idx < max_idx; x++) {
+                    if (live && !live[(int64_t)y * tile_width + x]) continue;
+                    int64_t tile_id = iid * tile_width * tile_height + int64_t(y) * tile_width + int64_t(x);
+                    isect_ids[cur_idx] = ((tile_id - key_tile_base) << 32) | (int64_t)depth_u32;
+                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
+                    ++cur_idx;
+                }
+            }
     }
     else if (fp.means != nullptr && footprint_masked(tile_min, tile_max)) {
         // The counting pass already ran the ray tests.
@@ -708,19 +746,18 @@ int64_t intersect_tile_count(int width, int height, int macro_log2) {
 
 /*[AutoHeaderGeneratorExport]*/
 void compute_tile_active(
-    TorchTensorView mask,   // [I, H_mask, W_mask] bool
+    const DeviceTensor3D<uint8_t>& mask,  // [I, H_mask, W_mask] bool
     int I, int width, int height,
     int macro_log2,         // binning granularity, core/Common.cuh
     int32_t* tile_active    // [I, tile_h, tile_w]
 ) {
-    const auto& ms = std::get<2>(mask);
-    const int H_mask = (int)ms[1], W_mask = (int)ms[2];
+    const int H_mask = (int)mask.size<1>(), W_mask = (int)mask.size<2>();
     const BinTile bt = bin_tile(macro_log2);
     const uint32_t tile_width = _CEIL_DIV((uint32_t)width, bt.ix);
     const uint32_t tile_height = _CEIL_DIV((uint32_t)height, bt.iy);
     const uint32_t n_tiles = (uint32_t)I * tile_width * tile_height;
     tile_active_kernel<<<_LAUNCH_ARGS_1D(n_tiles, 256)>>>(
-        (const uint8_t*)std::get<0>(mask), I, H_mask, W_mask, width, height,
+        mask.data_ptr(), I, H_mask, W_mask, width, height,
         tile_width, tile_height, bt, tile_active);
     CHECK_DEVICE_ERROR(cudaGetLastError());
 }
@@ -789,7 +826,7 @@ void accumulate_active_radii(
     DeviceVector<float3> means,
     DeviceVector<float3> scales,
     DeviceVector<float> opacities,
-    TorchTensorView viewmats,
+    const DeviceTensor2D<float4>& viewmats,
     DeviceTensor2D<uint2> aabb,
     const uint32_t image_width,
     const uint32_t image_height,
@@ -810,7 +847,7 @@ void accumulate_active_radii(
     active_radii_accum_kernel<<<_LAUNCH_ARGS_1D(total, 256)>>>(
         (uint32_t)num_splats, (uint32_t)total,
         means.data_ptr(), scales.data_ptr(), opacities.data_ptr(),
-        (const float*)std::get<0>(viewmats), aabb.data_ptr(),
+        (const float*)viewmats.data_ptr(), aabb.data_ptr(),
         image_width, image_height,
         image_ids ? image_ids->data_ptr() : nullptr,
         gaussian_ids ? gaussian_ids->data_ptr() : nullptr,
@@ -826,11 +863,11 @@ std::tuple<
     DeviceTensor3D<int32_t>   // offsets [I, tile_h, tile_w]
 > do_intersect_tile_generic(
     DeviceTensor2D<uint2> aabb,   // [*N] packed, core/AabbQuant.cuh
-    DeviceTensorFloatND depths,   // [*N] float32
+    DeviceTensorFloat2D depths,   // [*N] float32
     ProjEllipseView ellipse,      // .data null for AABB mode
     FootprintView footprint,      // .means null for the ellipse / AABB test
     const uint32_t I,
-    TorchTensorView intrins,      // [I, 4]
+    const DeviceVector<float4>& intrins,      // [I, 4]
     const uint32_t image_width,
     const uint32_t image_height,
     DeviceVector<int32_t>* image_ids, // null for non-packed
@@ -856,7 +893,8 @@ std::tuple<
     const bool exact = footprint.means != nullptr;
     const CameraModelType camera_model = exact ? cmt(footprint.camera_model) : CameraModelType::PINHOLE;
     const bool panorama = camera_model == CameraModelType::EQUIRECTANGULAR;
-    if (exact && ellipse.data == nullptr)
+    // A view that sees no splat has zero-size rows, which may have no buffer.
+    if (exact && ellipse.data == nullptr && total_count > 0)
         throw std::runtime_error("tile intersect: exact footprints read the opacity from the screen rows");
     FootprintDevice fp;
     DeviceVector<float> tile_quads;
@@ -866,7 +904,7 @@ std::tuple<
         fp.scales = footprint.scales;
         fp.gaussian_ids = footprint.gaussian_ids;
         fp.viewmats = footprint.viewmats;
-        fp.intrins = (const float4*)std::get<0>(intrins);
+        fp.intrins = intrins.data_ptr();
         fp.surfel = footprint.surfel;
         fp.planar = footprint_planar(camera_model, cdt(footprint.distortion));
     }
@@ -882,7 +920,7 @@ std::tuple<
         const CameraDistortionType cd = cdt(footprint.distortion);
         #define _QUADS(D) tile_quad_rays_kernel<CameraDistortionType::D> \
             <<<_LAUNCH_ARGS_1D(n_tile + n_block, 256)>>>( \
-                I, footprint.viewmats, (const float4*)std::get<0>(intrins), dist_buf, \
+                I, footprint.viewmats, intrins.data_ptr(), dist_buf, \
                 (int)camera_model, tile_width, tile_height, bt, \
                 (float)image_width, (float)image_height, (float3*)tile_quads.data_ptr())
         if (cd == CameraDistortionType::None) _QUADS(None);
@@ -1054,7 +1092,7 @@ std::tuple<
         )<<<_LAUNCH_ARGS_1D(I*N, 256)>>>(
             packed ? 1 : I, N,
             image_ids != nullptr ? image_ids->data_ptr() : nullptr,
-            (const float4*)std::get<0>(intrins),
+            intrins.data_ptr(),
             aabb.data_ptr(),
             image_width, image_height,
             depths.data_ptr(),

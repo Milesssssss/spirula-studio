@@ -33,6 +33,8 @@ BgTvBlocks bg_tv_blocks(uint3 bid, int nl_per_row, int W) {
     return b;
 }
 
+// A table past 2^30 cells is swept a dispatch of whole grids at a time,
+// pointers offset to its first; N_total, the whole table's, normalizes.
 struct TvParams {
     float* fp32;
     uint* q16;
@@ -42,6 +44,8 @@ struct TvParams {
     float v_tv_loss;
     int inplace;
     int nl_per_row;    // (ni, li) blocks per grid row -- see bg_tv_blocks
+    int N_total;
+    int _pad0;
 };
 
 struct TvFwdParams {
@@ -51,6 +55,8 @@ struct TvFwdParams {
     float* partials;   // one per workgroup
     int N, C, L, H, W;
     uint groups;
+    int N_total;
+    int _pad0;
 };
 
 groupshared float _bt_red_waves[32];  // 256 / 8 max waves
@@ -124,7 +130,7 @@ void bilagrid_tv_loss_fwd(uint3 wg: SV_GroupID, uint tid: SV_GroupThreadID,
         ping ^= 1u;
     }
     float acc = acc_w * inv_kw + acc_h * inv_kh + acc_l * inv_kl;
-    float sum = _bt_reduce256(tid, acc / float(p.C * p.N));
+    float sum = _bt_reduce256(tid, acc / float(p.C * p.N_total));
     if (tid == 0) p.partials[wg.x] = sum;
 }
 
@@ -164,7 +170,7 @@ void bilagrid_tv_loss_bwd(uint3 bid: SV_GroupID, uint ftid: SV_GroupThreadID,
     int ni = idx;
     BgReader r = {p.fp32, p.q16, p.vbounds};
 
-    float s = p.v_tv_loss / float(6 * p.N);
+    float s = p.v_tv_loss / float(6 * p.N_total);
     float sx = s / float(p.L * p.H * (p.W - 1));
     float sy = s / float(p.L * (p.H - 1) * p.W);
     float sz = s / float((p.L - 1) * p.H * p.W);
@@ -213,7 +219,7 @@ struct ChannelMeanParams {
     int N, C, L, H, W;
     int inplace;
     int nl_per_row;    // (ni, li) blocks per grid row -- see bg_tv_blocks
-    int _pad0;
+    int N_total;
 };
 
 [shader("compute")]
@@ -237,7 +243,7 @@ void bilagrid_channel_mean_fwd(uint3 bid: SV_GroupID, uint ftid: SV_GroupThreadI
 
     const uint wsize = WaveGetLaneCount();
     const uint nwaves = 64u / wsize;
-    float inv_n = 1.0f / float(p.N * p.L * p.H * p.W);
+    float inv_n = 1.0f / (float(p.N_total) * float(p.L * p.H * p.W));
     for (int ci = 0; ci < p.C; ci++) {
         float val = inside ? bg_read(kValueQuant != 0, r, cell_base + ci) : 0.0f;
         float wsum = WaveActiveSum(val);
@@ -273,7 +279,8 @@ void bilagrid_channel_mean_bwd(uint3 bid: SV_GroupID, uint ftid: SV_GroupThreadI
 
     int cell_base = ((((ni * p.L) + li) * p.H + hi) * p.W + wi) * p.C;
     for (int ci = 0; ci < p.C; ci++) {
-        float grad = p.channel_mean[ci] / float(p.N * p.L * p.H * p.W);
+        float grad = p.channel_mean[ci] /
+                     (float(p.N_total) * float(p.L * p.H * p.W));
         int cell_idx = cell_base + ci;
         if (p.inplace != 0)
             p.v_bilagrid[cell_idx] += grad;

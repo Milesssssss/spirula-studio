@@ -1,6 +1,7 @@
 // ViewportPanel.cpp -- see ViewportPanel.h.
 
 #include "app/gui/ViewportPanel.h"
+#include "app/gui/CursorZoom.h"
 #include "checkpoint/SplatPly.h"
 #include "app/gui/ViewBookmarks.h"
 #include "data/FrustumTemplate.h"
@@ -1137,14 +1138,9 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         } else {
             float dx = io.MouseDelta.x, dy = io.MouseDelta.y;
             if (dx != 0 || dy != 0) {
-                // The middle button orbits in every viewport: a hand that
-                // learned it in the editor drags with it everywhere. Shift is
-                // a tool's modifier while one owns the left button.
                 const bool modal = _interactor &&
                                    _interactor->owns_left_button();
-                bool is_pan = _drag_button == ImGuiMouseButton_Right ||
-                              (io.KeyShift &&
-                               (_drag_button == ImGuiMouseButton_Middle || !modal));
+                const bool is_pan = drag_pans(_drag_button, io.KeyShift, modal);
                 if (spirula::env("NAV_DEBUG"))
                     std::fprintf(stderr,
                         "[nav] btn=%d pan=%d shift=%d d=(%.0f,%.0f) tgt=(%.3f,%.3f,%.3f) pos=(%.3f,%.3f,%.3f)\n",
@@ -1155,11 +1151,7 @@ void ViewportPanel::handle_input(float /*item_h*/) {
                 if (is_pan) {
                     _cam.pan(dx, dy);
                 } else {
-                    if (_cam.mode == NavCamera::Turntable ||
-                        _cam.mode == NavCamera::Trackball)
-                        _cam.orbit(dx, dy);
-                    else
-                        _cam.look(dx, dy);
+                    _cam.turn(dx, dy);
                     // An axis view is orthographic because it is an axis
                     // view; turned away from the axis it is a view again.
                     if (_ortho_auto) set_ortho(false);
@@ -1186,70 +1178,62 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         }
     }
 
-    // Keyboard: while the pointer is over the viewport or dragging, no text
-    // field wants input, and no modifier is down -- Ctrl+D is "deselect", and
-    // a viewport that also reads the D moves unasked.
-    const bool plain = !io.KeyCtrl && !io.KeyAlt && !io.KeyShift && !io.KeySuper;
-    const bool nav_keys = (hovered || _dragging) && !io.WantTextInput && plain;
-    NavCamera::Keys keys;
-    if (nav_keys) {
-        // A tool owns the letter keys -- they are its grammar -- so with one
-        // active the camera keeps only what nothing competes for.
-        const bool letters = !(_interactor && _interactor->blocks_fly_keys());
-        auto fly = [&](char c) {
-            return letters && ImGui::IsKeyDown((ImGuiKey)fly_key(c));
-        };
-        keys.w = fly('w');
-        keys.a = fly('a');
-        keys.s = fly('s');
-        keys.d = fly('d');
-        keys.e = fly('e');
-        keys.q = fly('q');
-        // The claim is what the Shortcut() calls are for: an unclaimed arrow is
-        // ALSO read by imgui's nav, which walks the focus along the toolbar.
-        // IsKeyDown still reads it -- ownership only filters the owner-aware.
-        const ImGuiInputFlags route = ImGuiInputFlags_RouteFocused |
-                                      ImGuiInputFlags_RouteFromRootWindow;
-        const ImGuiKey arrows[] = {ImGuiKey_UpArrow, ImGuiKey_DownArrow,
-                                   ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
-        for (ImGuiKey key : arrows) ImGui::Shortcut(key, route);
-        keys.up = ImGui::IsKeyDown(ImGuiKey_UpArrow);
-        keys.down = ImGui::IsKeyDown(ImGuiKey_DownArrow);
-        keys.left = ImGui::IsKeyDown(ImGuiKey_LeftArrow);
-        keys.right = ImGui::IsKeyDown(ImGuiKey_RightArrow);
-    }
+    // Keyboard: while the pointer is over the viewport or dragging. A tool
+    // owns the letter keys -- they are its grammar -- so with one active the
+    // camera keeps only what nothing competes for.
+    const NavCamera::Keys keys = held_nav_keys(
+        hovered || _dragging, !(_interactor && _interactor->blocks_fly_keys()));
 
     // Scroll = dolly (browser wheel deltaY is ~+-100 per notch, ImGui is
     // +-1 with the opposite sign convention). With a movement key held it is
     // the speed instead, the way a fly-through camera learns its pace.
     if (hovered && io.MouseWheel != 0.0f) {
-        const bool moving = keys.w || keys.a || keys.s || keys.d || keys.e ||
-                            keys.q || keys.up || keys.down || keys.left ||
-                            keys.right;
-        if (moving) {
-            _cam.speed_exp = std::clamp(_cam.speed_exp + io.MouseWheel * 0.1f,
-                                        -2.0f, 2.0f);
+        if (keys.any()) {
+            _cam.step_speed(io.MouseWheel);
             _nav_edits++;
         } else {
             _frame_anim = false;
+            const int w = std::max(1, (int)rsz.x), h = std::max(1, (int)rsz.y);
+            float fx, fy;
+            compute_intrinsics(w, h, fx, fy);
+            const float u = ((io.MousePos.x - rmin.x) / rsz.x - 0.5f) * w / fx;
+            const float v = ((io.MousePos.y - rmin.y) / rsz.y - 0.5f) * h / fy;
             if (_ortho) {
                 // Moving forward changes nothing about an orthographic image, so
                 // every mode zooms the way the orbiting ones do.
+                const float old_dist = std::max(nav_dist(), 1e-6f);
                 const float k = std::exp(-io.MouseWheel * 100.0f * 0.004f *
                                          _cam.speed() * 0.2f);
                 for (int i = 0; i < 3; i++)
                     _cam.pos[i] = _cam.target[i] + (_cam.pos[i] - _cam.target[i]) * k;
+                float right[3], up[3];
+                _cam.axis_right(right);
+                _cam.axis_up(up);
+                const float scale = std::max(nav_dist(), 1e-6f) / old_dist;
+                if (std::isfinite(u) && std::isfinite(v) && std::isfinite(scale))
+                    cursor_zoom_ortho(_cam.pos, _cam.target, right, up, u, v, scale);
             } else {
+                float old_pos[3] = {_cam.pos[0], _cam.pos[1], _cam.pos[2]};
                 _cam.dolly(-io.MouseWheel * 100.0f);
+                float dcv[3], m[12], forward[3];
+                if (std::isfinite(u) && std::isfinite(v) &&
+                    viewer_pixel_ray(_cam_model, u, v, dcv)) {
+                    _cam.c2w(m);
+                    _cam.axis_forward(forward);
+                    float ray[3];
+                    for (int i = 0; i < 3; i++)
+                        ray[i] = m[i*4] * dcv[0] - m[i*4+1] * dcv[1] - m[i*4+2] * dcv[2];
+                    cursor_zoom_perspective(_cam.pos, _cam.target, old_pos, forward, ray);
+                }
             }
             _dirty = true;
         }
     }
 
-    if (nav_keys) {
-        float dt = std::min(io.DeltaTime, 0.1f);
-        if (_cam.keyboard_tick(dt, keys)) _dirty = true, _frame_anim = false;
-    }
+    if (keys.any() && _cam.keyboard_tick(std::min(io.DeltaTime, 0.1f), keys))
+        _dirty = true, _frame_anim = false;
+    // Alt+1..4 pick a navigation mode, on every screen that shows this view.
+    if (const int m = pressed_nav_mode(hovered || _dragging); m >= 0) set_nav_mode(m);
     // The numeric-pad views every 3D package shares: 1 front, 3 right, 7 top,
     // Ctrl for the far side, 5 for perspective / orthographic.
     if (hovered && !io.WantTextInput && !io.KeyAlt && !io.KeyShift) {
@@ -1270,11 +1254,11 @@ void ViewportPanel::handle_input(float /*item_h*/) {
         handle_view_keys();
     }
 
-    // Gamepad: always active, like the browser's gamepadTick loop.
-    {
-        float dt = std::min(io.DeltaTime, 0.1f);
-        if (_cam.gamepad_tick(dt)) _dirty = true, _frame_anim = false;
-    }
+    // Gamepad: always active, like the browser's gamepadTick loop, unless a
+    // tool has handed it to another view.
+    if (!(_interactor && _interactor->owns_gamepad()) &&
+        _cam.gamepad_tick(std::min(io.DeltaTime, 0.1f)))
+        _dirty = true, _frame_anim = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,6 +1746,14 @@ void ViewportPanel::draw_controls(bool engine, const ImVec2& avail) {
     ImGui::SetCursorScreenPos(origin);
 }
 
+void ViewportPanel::set_nav_mode(int mode) {
+    const int m = std::clamp(mode, 0, 3);
+    if ((int)_cam.mode == m) return;
+    _cam.mode = (NavCamera::Mode)m;
+    _auto_nav_mode = false;
+    _nav_edits++;
+}
+
 void ViewportPanel::draw_options(bool engine) {
     const float w = px(kOptionW);
     auto field = [&] { ImGui::SetNextItemWidth(w); };
@@ -1786,7 +1778,8 @@ void ViewportPanel::draw_options(bool engine) {
                            kNavModes[2]->get(), kNavModes[3]->get()});
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-        if (ui::SliderFloatRaw("##speed", &_cam.speed_exp, -2.0f, 2.0f, "spd 10^%.1f"))
+        if (ui::SliderFloatRaw("##speed", &_cam.speed_exp, NavCamera::kSpeedExpMin,
+                               NavCamera::kSpeedExpMax, "spd 10^%.1f"))
             _nav_edits++;
         ui::help_on_hover(msg::viewport_speed_help);
         if (_centers_known) {

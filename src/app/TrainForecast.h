@@ -65,6 +65,7 @@ struct VramForecast : ResourceForecast {
     double unpooled = 0.0;
     double grow_peak_mean = 0.0;
     double grow_peak_pixels = 0.0;
+    double pixel_peak = 0.0;     // the Pixel category at the finest stage still to come
     double growth_power = 1.0;   // the rest of it ~ msplats^p, the fits' mixture
     double sh_bytes = 0.0;       // of `category[Splat]`, the SH rows
 };
@@ -93,6 +94,10 @@ struct MemorySample {
     int64_t splats_next = 0;     // what the next one will, after densify
     std::array<size_t, (int)VramCategory::Count> pool_used{};
     std::array<size_t, (int)VramCategory::Count> pool_cap{};
+    // Of the buffers that own memory, those training steps asked for: the most
+    // asked of each, summed, and their sizes (DevicePool::category_bytes).
+    // Zero where nothing was marked: then all of the pool is training's.
+    std::array<size_t, (int)VramCategory::Count> pool_train{}, pool_train_cap{};
     size_t scratch = 0;
     bool has_process = false, has_used = false, has_total = false, has_commit = false;
     uint64_t process_bytes = 0, used_bytes = 0, total_bytes = 0;
@@ -104,7 +109,9 @@ struct MemorySample {
     // came to (DevicePool::arena_phases).
     size_t arena_cap = 0;
     std::array<size_t, (int)PoolPhase::Count> phase_pixels{}, phase_splats{}, phase_capped{};
-    // The most visible and splat-tile pairs one forward has made
+    // The same asked in training steps.
+    std::array<size_t, (int)PoolPhase::Count> train_pixels{}, train_splats{}, train_capped{};
+    // The most visible and splat-tile pairs one training forward has made
     // (engine_get_isect_peaks): what the tile phase's bands are cut from.
     int64_t isect_pairs = 0, isect_count = 0;
     int64_t isect_step = 0;      // the step's last forward's splat-tile pairs
@@ -246,6 +253,12 @@ private:
         return _sp_share * std::pow(r, kSplatPixelTimeExp) + 1.0 - _sp_share;
     }
     double memory_x(const MemModel& m, double msplats, int step) const;
+    // The Pixel category at `step`: what training asks grows with the pixels,
+    // and no buffer shrinks.
+    double pixel_bytes_at(int step) const {
+        const double g = std::max(1.0, pixel_ratio(step) / _image_ratio);
+        return _pixel.other + std::max(_pixel.held, _pixel.asked * g);
+    }
     double sample_ratio(int step, int divisor) const;
     // f(first, end, coeffs, r) over [from, to) in pieces of constant SH
     // coefficients and pixel ratio.
@@ -302,7 +315,11 @@ private:
     int _history_skip = 0;
     double _others_mean = 0.0, _others_sq = 0.0;
     int _others_n = 0;
-    double _image_bytes = 0.0;           // the Image category at _image_ratio
+    // The Pixel category: buffers no training step asked for, those it did,
+    // and what it asked of them at _image_ratio.
+    struct Held { double other = 0.0, held = 0.0, asked = 0.0; };
+    static Held held_by_training(const MemorySample& m, int c, double owned);
+    Held _pixel;
     double _image_ratio = 1.0;
     VramForecast _vram;
 

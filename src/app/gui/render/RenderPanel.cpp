@@ -10,6 +10,7 @@
 #include "app/gui/ViewportPanel.h"
 #include "checkpoint/BackgroundExport.h"
 #include "data/DatasetParser.h"
+#include "data/ImageDiscovery.h"
 #include "i18n/catalog/EditTransform.h"
 #include "i18n/catalog/Gui.h"
 #include "i18n/catalog/Render.h"
@@ -299,26 +300,6 @@ void RenderSession::handle_keys(bool over_view, bool over_list) {
 // ===========================================================================
 // The panel
 // ===========================================================================
-
-void RenderSession::draw_status() {
-    if (!_have_project) return;
-    if (_flying) {
-        ui::TextDisabled(msg::fly_hint);
-        return;
-    }
-    if (_xform.active()) {
-        ui::TextDisabled(_xform.kind() == XformKind::Scale && single_selected() >= 0
-                             ? msg::hint_op_fov : msg::hint_op);
-        return;
-    }
-    if (_pick_target || _pick_waiting) {
-        ui::TextDisabled(msg::hint_pick);
-        return;
-    }
-    bool any = false;
-    for (uint8_t s : _sel) any = any || s;
-    ui::TextDisabled(any ? msg::hint_selected : msg::hint_idle);
-}
 
 void RenderSession::draw_overwrite_popup() {
     if (_ask_overwrite) {
@@ -1544,7 +1525,7 @@ void RenderSession::draw_project_section(float full) {
     if (fs::is_directory(fs::u8path(dir), ec)) {
         int shown = 0;
         for (const auto& e : fs::directory_iterator(fs::u8path(dir), ec)) {
-            if (e.path().extension() != ".json" || shown >= 8) continue;
+            if (image_discovery::is_hidden(e.path()) || e.path().extension() != ".json" || shown >= 8) continue;
             ImGui::PushID(shown++);
             if (ui::SelectableRaw(e.path().filename().string())) open_from(e.path().string());
             ImGui::PopID();

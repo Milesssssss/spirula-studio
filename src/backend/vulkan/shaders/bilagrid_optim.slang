@@ -1,5 +1,6 @@
 // Fused bilagrid TV optimizers, one 256-cell codec block per workgroup.
 // Cross-block TV reads can see partially updated neighbours, as on CUDA.
+// A dispatch covers whole grids from cam0, with every pointer offset there.
 // BgOptimParams exceeds the 128-byte push limit and goes through the params ring.
 // Spec constants: 0 = kQuantBits (0/4/8), 1 = kValueQuant (fp32/q16).
 
@@ -22,7 +23,7 @@ struct BgOptimParams {
     float2* quant_bounds2; // adagrad quant [n_blocks]
     float* image_grad;     // [C_batch, L, H, W, C]
     int* cam_indices;      // [C_batch] (has_cam_indices)
-    int N_grids, C_batch, C, L, H, W;
+    int N_grids, C_batch, C, L, H, W;  // N_grids: the whole table
     float lr;
     float tv_weight;
     int adam_step;
@@ -30,7 +31,7 @@ struct BgOptimParams {
     uint total_cells;
     uint wgs_per_row;
     float grad_scale;      // on the image gradient only
-    uint _pad;
+    int cam0;              // first grid of this dispatch
 };
 
 groupshared float _bo_val[256];
@@ -71,8 +72,8 @@ void _bo_grad_and_value(BgOptimParams p, uint block_id, uint blk_rd, uint tid,
         uint base_idx = block_id * 256u;
         if (base_idx < p.total_cells) {
             uint per_slot = uint(p.L * p.H * p.W * p.C);
-            int cam_lo = int(base_idx / per_slot);
-            int cam_hi = int(min(base_idx + 255u, p.total_cells - 1u) / per_slot);
+            int cam_lo = p.cam0 + int(base_idx / per_slot);
+            int cam_hi = p.cam0 + int(min(base_idx + 255u, p.total_cells - 1u) / per_slot);
             if (p.has_cam_indices == 0) {
                 has_ig = (cam_lo < p.C_batch) ? 1u : 0u;
             } else {
@@ -123,12 +124,13 @@ void _bo_grad_and_value(BgOptimParams p, uint block_id, uint blk_rd, uint tid,
     if (inside && _bo_has_img_grad != 0u) {
         int per_slot = p.L * p.H * p.W * p.C;
         int cell_off = (((l * p.H + h) * p.W + w) * p.C) + ci;
+        int table_cam = p.cam0 + cam;
         if (p.has_cam_indices == 0) {
-            if (cam < p.C_batch)
-                image_g = p.image_grad[cam * per_slot + cell_off];
+            if (table_cam < p.C_batch)
+                image_g = p.image_grad[table_cam * per_slot + cell_off];
         } else {
             for (int b = 0; b < p.C_batch; b++) {
-                if (p.cam_indices[b] == cam)
+                if (p.cam_indices[b] == table_cam)
                     image_g += p.image_grad[b * per_slot + cell_off];
             }
         }

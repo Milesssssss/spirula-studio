@@ -226,7 +226,7 @@ void TrainForecast::reset(const ForecastSetup& s) {
     _history_skip = 0;
     _others_mean = _others_sq = 0.0;
     _others_n = 0;
-    _image_bytes = 0.0;
+    _pixel = Held{};
     _image_ratio = 0.0;
     _vram = VramForecast{};
     _steps.clear();
@@ -850,7 +850,23 @@ bool pairs_known(const MemorySample& m) {
     return m.isect_count > 0 && m.isect_pairs > 0 && m.arena_cap > 0;
 }
 
+// Whether the pool told training steps' requests apart from the rest's.
+bool train_marked(const MemorySample& m) {
+    for (size_t b : m.pool_train_cap)
+        if (b > 0) return true;
+    return false;
+}
+
 }  // namespace
+
+// A preview or a validation check renders at the loaded size whatever the
+// stage, growing the buffers training shares with it: only what training asked
+// follows its pixels and pairs.
+TrainForecast::Held TrainForecast::held_by_training(const MemorySample& m, int c, double owned) {
+    if (!train_marked(m)) return {0.0, owned, owned};
+    const double held = std::min(owned, (double)m.pool_train_cap[(size_t)c]);
+    return {owned - held, held, std::min(held, (double)m.pool_train[(size_t)c])};
+}
 
 void TrainForecast::add_memory(const MemorySample& m) {
     std::lock_guard<std::mutex> lk(_mu);
@@ -988,7 +1004,17 @@ void TrainForecast::refresh_vram(const MemorySample& m) {
             std::sqrt(std::max(0.0, _others_sq - _others_mean * _others_mean)),
             0.01 * v.capacity);
     }
-    _image_bytes = v.category[(int)VramCategory::Image];
+    const double pixel_now = v.category[(int)VramCategory::Pixel];
+    _pixel = held_by_training(m, (int)VramCategory::Pixel, pixel_now);
+    // What the finest resolution stage still to come grows it to.
+    v.pixel_peak = pixel_now;
+    const int total = _setup.schedule.total_steps();
+    if (m.step + 1 < total) {
+        v.pixel_peak = pixel_bytes_at(m.step + 1);
+        for (const auto& stage : _setup.resolution_stages)
+            if (stage.first > m.step + 1 && stage.first < total)
+                v.pixel_peak = std::max(v.pixel_peak, pixel_bytes_at(stage.first));
+    }
 
     if (_history_skip++ % _history_stride == 0)
         _history.push_back({(double)m.step, ours, v.others});
@@ -1005,20 +1031,27 @@ void TrainForecast::refresh_vram(const MemorySample& m) {
     const bool by_pairs = pairs_known(m);
     const double arena = arena_bytes(m);
     const double owned = v.category[sxp] - arena;
+    const Held own = held_by_training(m, sxp, owned);
     const double base = by_pairs ? owned : std::max(0.0, _grow_hw - splat_phase(m));
     const double fixed = by_pairs ? ours + _transient - owned - arena
                                   : ours - (splat_demand(m) - splat_phase(m)) - arena;
     // Owned bytes a visible pair: the screen row, box, depth and ids.
-    const double pair_bytes =
-        by_pairs ? std::max(0.0, owned - 4.0 * (double)m.isect_count) / (double)m.isect_pairs : 0.0;
+    const double pair_bytes = by_pairs
+        ? std::max(0.0, own.asked - 4.0 * (double)m.isect_count) / (double)m.isect_pairs : 0.0;
+    const bool marked = train_marked(m);
+    const auto& book_px = marked ? m.train_pixels : m.phase_pixels;
+    const auto& book_sp = marked ? m.train_splats : m.phase_splats;
+    const auto& book_cap = marked ? m.train_capped : m.phase_capped;
     const SplatSchedule& sch = _setup.schedule;
     const int next = m.step + 1;
     const int first = sch.first_densify(_setup.start_step);
     // Before the first densify step the live-splat scratch it allocates is an
     // estimate, and its spread says so.
     const bool provisional = first >= next;
-    const double extra_mean =
-        provisional ? kFirstDensifySplatShare * v.category[(int)VramCategory::Splat] : 0.0;
+    const double export_weights = provisional && sch.densify().preserve_export_score
+        ? double(sch.cap()) * sizeof(float) * 2 : 0.0;
+    const double extra_mean = provisional
+        ? kFirstDensifySplatShare * v.category[(int)VramCategory::Splat] + export_weights : 0.0;
     const double extra_sd =
         provisional ? kFirstDensifySplatSigma * v.category[(int)VramCategory::Splat] : 0.0;
 
@@ -1072,12 +1105,12 @@ void TrainForecast::refresh_vram(const MemorySample& m) {
         // The tile phase last: its keys are sorted in bands sized to the others.
         for (int i = 0; i < (int)PoolPhase::Count; ++i) {
             const int p = i + 1 < (int)PoolPhase::Count ? (i < tile ? i : i + 1) : tile;
-            const double px = (double)m.phase_pixels[p] * rr;
+            const double px = (double)book_px[p] * rr;
             // Per-splat slices are carved for cap_max from the first one on.
-            double capped = (double)m.phase_capped[p];
+            double capped = (double)book_cap[p];
             if (p == (int)PoolPhase::Densify && densifies && arena > 0.0 && capped <= 0.0)
                 capped = kDensifyBytesPerSplat * (double)sch.cap();
-            double sp = (double)m.phase_splats[p] * (by_pairs ? by_count : f) + capped;
+            double sp = (double)book_sp[p] * (by_pairs ? by_count : f) + capped;
             if (p == tile && by_pairs) {
                 // The intersector's own rule, at the pairs this demand brings.
                 const int bands = intersect_bands_for((int64_t)isects, (int64_t)pairs,
@@ -1100,7 +1133,8 @@ void TrainForecast::refresh_vram(const MemorySample& m) {
             }
             *pixels = std::min(most, std::max(0.0, most_px));
         }
-        return most + (by_pairs ? pair_bytes * pairs + 4.0 * isects : base * f);
+        return most + (by_pairs ? own.other + std::max(own.held, pair_bytes * pairs + 4.0 * isects)
+                                : base * f);
     };
 
     const double C = std::max(1, _setup.distinct_batches);
@@ -1113,10 +1147,9 @@ void TrainForecast::refresh_vram(const MemorySample& m) {
     auto band = [&](int step, double g_mean, double g_sd, int64_t count, double lift,
                     double lift_sd) {
         const bool extra = provisional && step >= first;
-        // Progressive resolution: the per-image buffers follow the pixels.
-        const double images =
-            _image_bytes * std::max(0.0, pixel_ratio(step) / _image_ratio - 1.0);
-        const double rest = fixed + images + (extra ? extra_mean : 0.0);
+        // Progressive resolution: the per-pixel buffers follow the pixels.
+        const double pixels = pixel_bytes_at(step) - pixel_now;
+        const double rest = fixed + pixels + (extra ? extra_mean : 0.0);
         const double grown = grown_at(step, g_mean, count, lift, nullptr);
         const double sd = grown_at(step, g_mean + g_sd, count, lift, nullptr) - grown;
         // The engine's search may yet try finer binning tiles, and a trial
